@@ -5,12 +5,18 @@ import java.util.Set;
 
 final class LineClassifier {
     private static final Set<String> HASH_COMMENT = Set.of(
-            "py", "pyw", "sh", "bash", "zsh", "fish", "rb", "pl", "pm", "r", "yaml", "yml", "toml");
+            "py", "pyw", "sh", "bash", "zsh", "fish", "rb", "pl", "pm", "r", "yaml", "yml", "toml",
+            "ps1", "psm1", "cmake", "verse");
+    // Includes Unreal Engine shaders (usf, ush), inline implementation files (inl), and HLSL/GLSL/ISPC.
     private static final Set<String> C_STYLE = Set.of(
             "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "m", "mm", "java", "kt", "kts",
-            "js", "jsx", "ts", "tsx", "cs", "go", "rs", "swift", "scala", "css", "scss", "less");
+            "js", "jsx", "ts", "tsx", "cs", "go", "rs", "swift", "scala", "css", "scss", "less",
+            "inl", "ipp", "tpp", "ixx", "cppm", "usf", "ush", "hlsl", "hlsli", "glsl", "fx", "fxh", "ispc");
     private static final Set<String> SQL_STYLE = Set.of("sql", "lua", "hs");
     private static final Set<String> XML_STYLE = Set.of("xml", "html", "htm", "svg", "vue", "svelte");
+    // Unreal Engine configuration files comment with semicolons.
+    private static final Set<String> SEMICOLON_COMMENT = Set.of("ini");
+    private static final Set<String> BATCH = Set.of("bat", "cmd");
 
     private LineClassifier() {}
 
@@ -22,7 +28,16 @@ final class LineClassifier {
         if (trimmed.isBlank()) return false;
         if (HASH_COMMENT.contains(extension)) return !trimmed.startsWith("#");
         if (SQL_STYLE.contains(extension)) return !trimmed.startsWith("--");
+        if (SEMICOLON_COMMENT.contains(extension)) return !trimmed.startsWith(";");
+        if (BATCH.contains(extension)) return !isBatchComment(trimmed);
         return true;
+    }
+
+    private static boolean isBatchComment(String trimmed) {
+        if (trimmed.startsWith("::")) return true;
+        String command = trimmed.startsWith("@") ? trimmed.substring(1) : trimmed;
+        return command.regionMatches(true, 0, "rem", 0, 3)
+                && (command.length() == 3 || Character.isWhitespace(command.charAt(3)));
     }
 
     private static boolean scanBlock(String line, State state, String blockStart, String blockEnd,

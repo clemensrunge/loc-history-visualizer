@@ -110,10 +110,14 @@ final class LocChartPanel extends JPanel {
     }
 
     void showSeries(List<LocSnapshot> values, PathNode selected) {
+        showSeries(values, selected, "");
+    }
+
+    void showSeries(List<LocSnapshot> values, PathNode selected, String titleSuffix) {
         snapshots = values;
         path = selected.path();
         file = selected.file();
-        title = selected.path().isEmpty() ? "Project" : selected.path();
+        title = (selected.path().isEmpty() ? "Project" : selected.path()) + titleSuffix;
         metric = selected.metric();
         repaint();
     }

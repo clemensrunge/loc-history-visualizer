@@ -13,8 +13,11 @@ repositories {
 
 dependencies {
     intellijPlatform {
-        clion(providers.gradleProperty("platformVersion"))
-        bundledPlugin("com.intellij.clion")
+        // The plugin uses only IntelliJ Platform APIs, so it runs in CLion, Rider, and other JetBrains IDEs.
+        // Pass -PplatformLocalPath=<IDE install dir> to compile against an installed IDE instead of downloading CLion.
+        val localPlatform = providers.gradleProperty("platformLocalPath").orNull
+        if (localPlatform != null) local(localPlatform)
+        else clion(providers.gradleProperty("platformVersion"))
     }
     implementation("com.knuddels:jtokkit:1.1.0")
     implementation(project(":ctok-java"))
@@ -35,6 +38,12 @@ intellijPlatform {
         ideaVersion {
             sinceBuild = "253"
             untilBuild = provider { null }
+        }
+    }
+    // With -PplatformLocalPath, verifyPlugin checks binary compatibility against that installed IDE.
+    pluginVerification {
+        ides {
+            providers.gradleProperty("platformLocalPath").orNull?.let { local(file(it)) }
         }
     }
 }

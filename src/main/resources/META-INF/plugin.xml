@@ -4,11 +4,12 @@
     <vendor email="support@example.invalid">LOC History</vendor>
 
     <description><![CDATA[
-        Visualizes physical lines of code per folder and file across Git commits and branches.
+        Visualizes lines of code, RLOC, and OpenAI and Claude tokens per folder and file across Git commits
+        and branches. Works in CLion, Rider (including Unreal Engine projects), and other JetBrains IDEs.
     ]]></description>
 
+    <!-- Only IntelliJ Platform APIs are used, so the plugin installs in every JetBrains IDE. -->
     <depends>com.intellij.modules.platform</depends>
-    <depends>com.intellij.modules.clion</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow id="LOC History"

@@ -6,31 +6,71 @@ import dev.lochistory.model.FileMetrics;
 import dev.lochistory.model.HistoryResult;
 import dev.lochistory.model.LocSnapshot;
 
-import java.nio.file.Path;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.charset.StandardCharsets;
-import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
+import java.util.SortedMap;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 public final class LocHistoryAnalyzer {
-    private static final Pattern GREP_LINE = Pattern.compile("^[^:]+:(.*?):(\\d+):(.*)$");
+    /** Dot-directories, common build output, and Unreal Engine's generated per-project and per-plugin folders. */
     private static final Pattern EXCLUDED_PATH = Pattern.compile(
-            "(^|/)(?:\\.[^/]+|build|out|target|node_modules|vendor|dist|cmake-build-[^/]*)(?:/|$)");
+            "(^|/)(?:\\.[^/]+|build|out|target|node_modules|vendor|dist|cmake-build-[^/]*"
+                    + "|Binaries|Intermediate|Saved|DerivedDataCache)(?:/|$)");
+    /**
+     * Formats that are always binary. They are skipped without reading, which matters for Unreal projects
+     * that keep tens of gigabytes of assets in Git; any other binary file is still detected from its content.
+     */
+    private static final Set<String> BINARY_EXTENSIONS = Set.of(
+            "uasset", "umap", "ubulk", "uexp", "uptnl", "upk", "utoc", "ucas", "pak", "bk2", "bnk", "wem",
+            "bank", "pdb", "dll", "exe", "lib", "pch", "ipch", "so", "dylib", "png", "jpg", "jpeg", "tga",
+            "bmp", "psd", "exr", "dds", "tif", "tiff", "gif", "ico", "wav", "mp3", "ogg", "flac", "mp4",
+            "mov", "avi", "webm", "zip", "7z", "rar", "gz", "pdf", "xlsx", "xlsm", "docx", "pptx", "ttf",
+            "otf", "blend", "hdr");
+    /** Git treats a file as binary when its first 8,000 bytes contain a NUL byte. */
+    private static final int BINARY_PROBE_BYTES = 8000;
+    /** Larger files are data rather than source, and tokenizing them could exhaust an IDE's heap. */
+    static final int MAX_TEXT_BYTES = 16 << 20;
+    private static final byte[] LFS_POINTER =
+            "version https://git-lfs.github.com/spec/v1".getBytes(StandardCharsets.US_ASCII);
+    private static final FileMetrics NOT_COUNTED = new FileMetrics(Map.of());
+    /** Upper bound for source bytes being measured concurrently, which caps transient tokenizer memory. */
+    private static final int IN_FLIGHT_KIB = 16 * 1024;
+    /** Approximate heap cost of one file entry in one snapshot. */
+    private static final long BYTES_PER_SNAPSHOT_ENTRY = 80;
 
     private final List<TokenCounter> tokenCounters;
     private final GitCommandRunner git;
     private final Path repository;
+    /** Metrics per blob, extension, and binary override: reused across commits, analyses, and refreshes. */
+    private final Map<String, FileMetrics> blobMetrics = new ConcurrentHashMap<>();
+    private final Map<String, DiskEntry> diskMetrics = new ConcurrentHashMap<>();
+    private volatile HeadTree headTree;
 
     public LocHistoryAnalyzer(Path repository) {
         this(repository, List.of(new OpenAiTokenCounter(), new ClaudeTokenCounter()));
@@ -86,6 +126,7 @@ public final class LocHistoryAnalyzer {
                 .toList();
     }
 
+    /** The checked-out branch, or an empty string for a detached HEAD. */
     public String currentBranch(AnalysisProgress progress) throws GitCommandException {
         return git.run(progress, "branch", "--show-current").trim();
     }
@@ -97,31 +138,67 @@ public final class LocHistoryAnalyzer {
 
     public HistoryResult analyze(String branch, int maximumCommits, int sampleEvery,
                                  boolean respectGitIgnore, AnalysisProgress progress) throws GitCommandException {
+        requirePositive(sampleEvery);
         List<CommitInfo> all = readCommits(branch, maximumCommits * sampleEvery, progress);
-        List<CommitInfo> sampledNewestFirst = new ArrayList<>();
-        for (int i = 0; i < all.size() && sampledNewestFirst.size() < maximumCommits; i += sampleEvery) {
-            sampledNewestFirst.add(all.get(i));
-        }
-
-        return analyzeCommits(branch, sampledNewestFirst, respectGitIgnore, progress);
+        return analyzeCommits(branch, sample(all, sampleEvery, maximumCommits), respectGitIgnore, progress);
     }
 
     public HistoryResult analyzeAll(String branch, boolean respectGitIgnore,
                                     AnalysisProgress progress) throws GitCommandException {
-        return analyzeCommits(branch, readCommits(branch, 0, progress), respectGitIgnore, progress);
+        return analyzeAll(branch, 1, respectGitIgnore, progress);
+    }
+
+    /** Every {@code sampleEvery}th first-parent commit, from the newest back to the initial commit. */
+    public HistoryResult analyzeAll(String branch, int sampleEvery, boolean respectGitIgnore,
+                                    AnalysisProgress progress) throws GitCommandException {
+        requirePositive(sampleEvery);
+        List<CommitInfo> all = readCommits(branch, 0, progress);
+        return analyzeCommits(branch, sample(all, sampleEvery, Integer.MAX_VALUE), respectGitIgnore, progress);
+    }
+
+    private static void requirePositive(int sampleEvery) {
+        if (sampleEvery < 1) throw new IllegalArgumentException("Sample every must be at least 1");
+    }
+
+    private static List<CommitInfo> sample(List<CommitInfo> newestFirst, int sampleEvery, int maximumCommits) {
+        List<CommitInfo> sampled = new ArrayList<>();
+        for (int i = 0; i < newestFirst.size() && sampled.size() < maximumCommits; i += sampleEvery) {
+            sampled.add(newestFirst.get(i));
+        }
+        return sampled;
     }
 
     private HistoryResult analyzeCommits(String branch, List<CommitInfo> sampledNewestFirst,
                                          boolean respectGitIgnore, AnalysisProgress progress)
             throws GitCommandException {
+        Filters filters = new Filters(respectGitIgnore && hasGitIgnore());
         List<LocSnapshot> snapshots = new ArrayList<>();
-        Map<String, Map<CountingMetric, Integer>> tokenCache = new HashMap<>();
-        for (int i = sampledNewestFirst.size() - 1; i >= 0; i--) {
+        int total = sampledNewestFirst.size();
+        long entryBudget = Runtime.getRuntime().maxMemory() / 2 / BYTES_PER_SNAPSHOT_ENTRY;
+        long storedEntries = 0;
+        SortedMap<String, String> files = null;
+        String previous = null;
+        for (int i = total - 1; i >= 0; i--) {
             if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
-            progress.update((sampledNewestFirst.size() - 1 - i) / (double) Math.max(1, sampledNewestFirst.size()),
-                    "Counting " + sampledNewestFirst.get(i).shortHash());
             CommitInfo commit = sampledNewestFirst.get(i);
-            snapshots.add(new LocSnapshot(commit, countLines(commit.hash(), respectGitIgnore, progress, tokenCache)));
+            int done = total - 1 - i;
+            AnalysisProgress step = scaled(progress, done / (double) Math.max(1, total), 1.0 / Math.max(1, total),
+                    "Counting " + commit.shortHash() + " (" + (done + 1) + " of " + total + ")");
+            step.update(0, "");
+            if (previous == null) files = readTree(commit.hash(), step);
+            else applyDiff(files, previous, commit.hash(), step);
+            previous = commit.hash();
+            Map<String, FileMetrics> measured = measure(files, filters, step);
+            snapshots.add(new LocSnapshot(commit, measured));
+            storedEntries += measured.size();
+            long projected = storedEntries + (long) measured.size() * i;
+            if (projected > entryBudget) {
+                long fit = Math.max(1, entryBudget / Math.max(1, measured.size()));
+                throw new GitCommandException(String.format(Locale.ROOT,
+                        "%,d snapshots of about %,d files would not fit in the available memory. "
+                                + "Analyze at most about %,d commits at a time, for example with a larger "
+                                + "\"Sample every\" value.", total, measured.size(), fit));
+            }
         }
         return new HistoryResult(branch, snapshots);
     }
@@ -134,17 +211,20 @@ public final class LocHistoryAnalyzer {
         List<CommitInfo> commits = readCommits(ref, 1, progress);
         if (commits.isEmpty()) throw new GitCommandException("No commit found for " + ref);
         CommitInfo commit = commits.get(0);
-        return new LocSnapshot(commit, countLines(commit.hash(), respectGitIgnore, progress, new HashMap<>()));
+        Filters filters = new Filters(respectGitIgnore && hasGitIgnore());
+        return new LocSnapshot(commit, measure(readTree(commit.hash(), progress), filters, progress));
     }
 
-    /** Counts current disk contents, including non-ignored untracked files, without changing Git state. */
+    /**
+     * Fingerprints the working tree: HEAD, Git's status, and the size and time of every file that status
+     * lists. Files that status does not list match the index, so large repositories need no full scan.
+     */
     public String workingTreeRevision(AnalysisProgress progress) throws GitCommandException, IOException {
-        Path root = Path.of(git.run(progress, "rev-parse", "--show-toplevel").trim());
+        Path root = root(progress);
         StringBuilder revision = new StringBuilder(git.run(progress, "rev-parse", "HEAD"));
-        revision.append(git.run(progress, "status", "--porcelain=v1", "-z", "--untracked-files=all"));
-        for (String path : git.run(progress, "ls-files", "--full-name", "--cached", "--others",
-                "--exclude-standard", "-z").split("\0")) {
-            if (path.isEmpty()) continue;
+        String status = status(progress);
+        revision.append(status);
+        for (String path : statusPaths(status)) {
             Path file = root.resolve(path);
             if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 revision.append('\0').append(path).append(':').append(Files.size(file))
@@ -156,50 +236,94 @@ public final class LocHistoryAnalyzer {
 
     public HistoryResult appendWorkingTree(HistoryResult history, AnalysisProgress progress)
             throws GitCommandException, IOException {
-        if (git.run(progress, "status", "--porcelain=v1", "-z", "--untracked-files=all").isEmpty()) return history;
+        String status = status(progress);
+        if (status.isEmpty()) return history;
         List<LocSnapshot> snapshots = new ArrayList<>(history.snapshots());
-        snapshots.add(workingTreeSnapshot(progress));
+        snapshots.add(workingTreeSnapshot(status, progress));
         return new HistoryResult(history.branch(), snapshots);
     }
 
+    /** Counts current disk contents, including non-ignored untracked files, without changing Git state. */
     public LocSnapshot workingTreeSnapshot(AnalysisProgress progress) throws GitCommandException, IOException {
-        Path root = Path.of(git.run(progress, "rev-parse", "--show-toplevel").trim());
-        String listed = git.run(progress, "ls-files", "--full-name", "--cached", "--others", "--exclude-standard", "-z");
-        Set<String> paths = new java.util.TreeSet<>(List.of(listed.split("\0")));
-        paths.remove("");
-        if (!paths.isEmpty()) {
-            String ignored = git.runWithInput(progress, String.join("\0", paths) + "\0",
-                    "check-ignore", "--no-index", "-z", "--stdin");
-            paths.removeAll(List.of(ignored.split("\0")));
+        return workingTreeSnapshot(status(progress), progress);
+    }
+
+    private LocSnapshot workingTreeSnapshot(String status, AnalysisProgress progress)
+            throws GitCommandException, IOException {
+        Path root = root(progress);
+        String head = git.run(progress, "rev-parse", "HEAD").trim();
+        HeadTree cached = headTree;
+        if (cached == null || !cached.commit().equals(head)) {
+            cached = new HeadTree(head, readTree(head, scaled(progress, 0, 0.3, "Reading HEAD")));
+            headTree = cached;
         }
-        Map<String, FileMetrics> metrics = new LinkedHashMap<>();
-        for (String path : paths) {
-            if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
-            if (EXCLUDED_PATH.matcher(path).find()) continue;
+        // Unlisted files equal HEAD and reuse its blob metrics; listed files are read from disk.
+        SortedMap<String, String> committed = new TreeMap<>(cached.files());
+        Set<String> changed = statusPaths(status);
+        Map<String, Path> local = new TreeMap<>();
+        for (String path : changed) {
+            committed.remove(path);
             Path file = root.resolve(path);
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
-            byte[] bytes = Files.readAllBytes(file);
-            boolean binary = false;
-            for (byte value : bytes) if (value == 0) { binary = true; break; }
-            if (binary || bytes.length == 0) continue;
-            String text = new String(bytes, StandardCharsets.UTF_8);
-            Map<CountingMetric, Integer> counts = new EnumMap<>(CountingMetric.class);
-            LineClassifier.State state = new LineClassifier.State();
-            int loc = 0;
-            int rloc = 0;
-            // Split only at LF, matching git grep's physical-line counting.
-            String[] lines = text.split("\n", -1);
-            int length = lines.length - (text.endsWith("\n") ? 1 : 0);
-            for (int i = 0; i < length; i++) {
-                loc++;
-                if (LineClassifier.hasCode(path, lines[i], state)) rloc++;
-            }
-            counts.put(CountingMetric.LOC, loc);
-            counts.put(CountingMetric.RLOC, rloc);
-            for (TokenCounter counter : tokenCounters) counts.put(counter.metric(), counter.count(text));
-            metrics.put(path, new FileMetrics(counts));
+            if (isCandidate(path) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) local.put(path, file);
+        }
+        // The working-tree point always honors current ignore rules, including for tracked files.
+        Filters filters = new Filters(true);
+        Map<String, FileMetrics> metrics = new TreeMap<>(measure(committed, filters,
+                scaled(progress, 0.3, 0.6, "Counting unchanged files")));
+        filters.prepare(local.keySet(), progress);
+        for (var entry : local.entrySet()) {
+            if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
+            String path = entry.getKey();
+            if (filters.ignored.contains(path)) continue;
+            FileMetrics value = measureDisk(path, entry.getValue(), filters.textOverride(path));
+            if (value != NOT_COUNTED) metrics.put(path, value);
         }
         return new LocSnapshot(new CommitInfo("WORKTREE", Instant.now(), "Local working tree"), metrics);
+    }
+
+    private Path root(AnalysisProgress progress) throws GitCommandException {
+        return Path.of(git.run(progress, "rev-parse", "--show-toplevel").trim());
+    }
+
+    private String status(AnalysisProgress progress) throws GitCommandException {
+        // Background polling must not take Git's index lock away from the user's own Git commands.
+        return git.run(progress, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all");
+    }
+
+    private static Set<String> statusPaths(String status) {
+        Set<String> paths = new TreeSet<>();
+        String[] records = status.split("\0");
+        for (int i = 0; i < records.length; i++) {
+            String record = records[i];
+            if (record.length() < 4) continue;
+            paths.add(record.substring(3));
+            char index = record.charAt(0);
+            // Renames and copies are followed by their source path.
+            if ((index == 'R' || index == 'C') && i + 1 < records.length) paths.add(records[++i]);
+        }
+        return paths;
+    }
+
+    private FileMetrics measureDisk(String path, Path file, Boolean textOverride) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        DiskEntry cached = diskMetrics.get(path);
+        if (cached != null && cached.size() == attributes.size()
+                && cached.modified() == attributes.lastModifiedTime().toMillis()
+                && java.util.Objects.equals(cached.textOverride(), textOverride)) return cached.metrics();
+        FileMetrics metrics;
+        if (attributes.size() == 0 || attributes.size() > MAX_TEXT_BYTES) {
+            metrics = NOT_COUNTED;
+        } else {
+            try (InputStream input = Files.newInputStream(file)) {
+                byte[] probe = input.readNBytes(BINARY_PROBE_BYTES);
+                // Binary files are recognized from their first bytes and never read completely.
+                if (textOverride == null && isNotSource(probe)) metrics = NOT_COUNTED;
+                else metrics = measureText(path, concat(probe, input.readAllBytes()), textOverride);
+            }
+        }
+        diskMetrics.put(path, new DiskEntry(attributes.size(), attributes.lastModifiedTime().toMillis(),
+                textOverride, metrics));
+        return metrics;
     }
 
     private List<CommitInfo> readCommits(String branch, int limit, AnalysisProgress progress)
@@ -223,59 +347,297 @@ public final class LocHistoryAnalyzer {
         return commits;
     }
 
-    private Map<String, FileMetrics> countLines(String commit, boolean respectGitIgnore, AnalysisProgress progress,
-                                                 Map<String, Map<CountingMetric, Integer>> tokenCache)
-            throws GitCommandException {
-        String output = git.run(progress, "grep", "-I", "-n", "-e", "^", commit, "--", ".");
-        Map<String, MutableMetrics> counted = new LinkedHashMap<>();
-        Map<String, LineClassifier.State> states = new HashMap<>();
-        for (String line : output.lines().toList()) {
-            Matcher matcher = GREP_LINE.matcher(line);
-            if (!matcher.matches()) continue;
-            String path = matcher.group(1);
-            if (EXCLUDED_PATH.matcher(path).find()) continue;
-            int number = Integer.parseInt(matcher.group(2));
-            MutableMetrics value = counted.computeIfAbsent(path, ignored -> new MutableMetrics());
-            value.loc = Math.max(value.loc, number);
-            if (LineClassifier.hasCode(path, matcher.group(3),
-                    states.computeIfAbsent(path, ignored -> new LineClassifier.State()))) value.rloc++;
-        }
-        if (respectGitIgnore && hasGitIgnore() && !counted.isEmpty()) {
-            String input = String.join("\0", counted.keySet()) + "\0";
-            String ignored = git.runWithInput(progress, input, "check-ignore", "--no-index", "-z", "--stdin");
-            Set<String> ignoredPaths = new HashSet<>(List.of(ignored.split("\0")));
-            ignoredPaths.forEach(counted::remove);
-        }
-        // Git blob IDs let unchanged files reuse token counts across historical commits.
-        Map<String, String> blobs = new HashMap<>();
-        for (String record : git.run(progress, "ls-tree", "-r", "-z", commit).split("\0")) {
+    /** Regular files that might be source, keyed by root-relative path with their blob IDs. */
+    private SortedMap<String, String> readTree(String commit, AnalysisProgress progress) throws GitCommandException {
+        SortedMap<String, String> files = new TreeMap<>();
+        git.stream(progress, null, output -> forEachRecord(output, record -> {
             int tab = record.indexOf('\t');
-            if (tab < 0) continue;
+            if (tab < 0) return;
             String[] metadata = record.substring(0, tab).split(" ");
-            if (metadata.length == 3 && metadata[1].equals("blob")) blobs.put(record.substring(tab + 1), metadata[2]);
-        }
-        Map<String, FileMetrics> result = new LinkedHashMap<>();
-        for (var entry : counted.entrySet()) {
-            if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
-            Map<CountingMetric, Integer> counts = new EnumMap<>(CountingMetric.class);
-            counts.put(CountingMetric.LOC, entry.getValue().loc);
-            counts.put(CountingMetric.RLOC, entry.getValue().rloc);
-            String blob = blobs.get(entry.getKey());
-            Map<CountingMetric, Integer> tokens = tokenCache.get(blob);
-            if (tokens == null) {
-                String text = git.run(progress, "show", commit + ":" + entry.getKey());
-                tokens = new EnumMap<>(CountingMetric.class);
-                for (TokenCounter counter : tokenCounters) tokens.put(counter.metric(), counter.count(text));
-                if (blob != null) tokenCache.put(blob, Map.copyOf(tokens));
+            String path = record.substring(tab + 1);
+            if (metadata.length == 3 && metadata[1].equals("blob") && metadata[0].startsWith("100")
+                    && isCandidate(path)) {
+                files.put(path, metadata[2]);
             }
-            counts.putAll(tokens);
-            result.put(entry.getKey(), new FileMetrics(counts));
+        }), "ls-tree", "-r", "-z", "--full-tree", "--end-of-options", commit);
+        return files;
+    }
+
+    /** Moves a file list from one commit to another, reading only the paths that differ. */
+    private void applyDiff(SortedMap<String, String> files, String from, String to, AnalysisProgress progress)
+            throws GitCommandException {
+        String[] pending = {null};
+        git.stream(progress, null, output -> forEachRecord(output, record -> {
+            if (pending[0] == null) {
+                pending[0] = record;
+                return;
+            }
+            // ":<old mode> <new mode> <old blob> <new blob> <status>" followed by the path.
+            String[] metadata = pending[0].split(" ");
+            pending[0] = null;
+            if (metadata.length < 5) return;
+            boolean regular = metadata[1].startsWith("100") && !metadata[4].startsWith("D");
+            if (regular && isCandidate(record)) files.put(record, metadata[3]);
+            else files.remove(record);
+        }), "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--end-of-options", from, to);
+    }
+
+    private static boolean isCandidate(String path) {
+        return !EXCLUDED_PATH.matcher(path).find() && !BINARY_EXTENSIONS.contains(extension(path));
+    }
+
+    private Map<String, FileMetrics> measure(SortedMap<String, String> files, Filters filters,
+                                             AnalysisProgress progress) throws GitCommandException {
+        filters.prepare(files.keySet(), progress);
+        Map<String, String> keys = new LinkedHashMap<>();
+        Map<String, Map<String, Request>> missing = new LinkedHashMap<>();
+        for (var entry : files.entrySet()) {
+            String path = entry.getKey();
+            if (filters.ignored.contains(path)) continue;
+            Boolean textOverride = filters.textOverride(path);
+            if (Boolean.FALSE.equals(textOverride)) continue;
+            String key = entry.getValue() + ':' + extension(path) + (textOverride == null ? "" : "!");
+            keys.put(path, key);
+            if (!blobMetrics.containsKey(key)) {
+                missing.computeIfAbsent(entry.getValue(), ignored -> new LinkedHashMap<>())
+                        .putIfAbsent(key, new Request(path, textOverride));
+            }
         }
+        if (!missing.isEmpty()) readBlobs(missing, progress);
+        Map<String, FileMetrics> result = new LinkedHashMap<>();
+        keys.forEach((path, key) -> {
+            FileMetrics value = blobMetrics.get(key);
+            if (value != null && value != NOT_COUNTED) result.put(path, value);
+        });
         return result;
     }
 
-    private static final class MutableMetrics {
-        private int loc;
-        private int rloc;
+    /** Streams all missing blobs through one Git process and measures them on several threads. */
+    private void readBlobs(Map<String, Map<String, Request>> missing, AnalysisProgress progress)
+            throws GitCommandException {
+        List<String> blobs = new ArrayList<>(missing.keySet());
+        int threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() - 1));
+        Semaphore inFlight = new Semaphore(IN_FLIGHT_KIB);
+        List<Future<?>> work = new ArrayList<>();
+        ExecutorService workers = Executors.newFixedThreadPool(threads, runnable -> {
+            Thread thread = new Thread(runnable, "LOC history counter");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            git.stream(progress, input -> {
+                for (String blob : blobs) input.write((blob + "\n").getBytes(StandardCharsets.US_ASCII));
+            }, output -> {
+                BlobReader reader = new BlobReader(output);
+                for (int i = 0; i < blobs.size(); i++) {
+                    if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
+                    if (i % 200 == 0) {
+                        progress.update(i / (double) blobs.size(),
+                                String.format(Locale.ROOT, "Reading %,d of %,d new files", i, blobs.size()));
+                    }
+                    String blob = blobs.get(i);
+                    Map<String, Request> requests = missing.get(blob);
+                    long size = reader.header(blob);
+                    byte[] probe = reader.read((int) Math.min(size, BINARY_PROBE_BYTES));
+                    boolean forced = requests.values().stream().anyMatch(request -> request.textOverride() != null);
+                    if (size == 0 || size > MAX_TEXT_BYTES || (!forced && isNotSource(probe))) {
+                        // Skip unread content as it streams past, so large binaries never occupy the heap.
+                        reader.skip(size - probe.length);
+                        requests.keySet().forEach(key -> blobMetrics.put(key, NOT_COUNTED));
+                        continue;
+                    }
+                    byte[] content = concat(probe, reader.read((int) (size - probe.length)));
+                    reader.finish();
+                    int permits = (int) Math.max(1, Math.min(IN_FLIGHT_KIB, size / 1024));
+                    acquire(inFlight, permits, progress);
+                    work.add(workers.submit(() -> {
+                        try {
+                            requests.forEach((key, request) ->
+                                    blobMetrics.put(key, measureText(request.path(), content, request.textOverride())));
+                        } finally {
+                            inFlight.release(permits);
+                        }
+                    }));
+                }
+            }, "cat-file", "--batch");
+            for (Future<?> future : work) future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new GitCommandException("Analysis interrupted");
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (e.getCause() instanceof Error error) throw error;
+            throw new GitCommandException("Could not count files: " + e.getCause().getMessage());
+        } finally {
+            workers.shutdownNow();
+        }
     }
+
+    private static void acquire(Semaphore semaphore, int permits, AnalysisProgress progress)
+            throws GitCommandException {
+        try {
+            while (!semaphore.tryAcquire(permits, 100, TimeUnit.MILLISECONDS)) {
+                if (progress.isCancelled()) throw new GitCommandException("Analysis cancelled");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new GitCommandException("Analysis interrupted");
+        }
+    }
+
+    private FileMetrics measureText(String path, byte[] bytes, Boolean textOverride) {
+        if (bytes.length == 0) return NOT_COUNTED;
+        if (textOverride == null && isNotSource(bytes)) return NOT_COUNTED;
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        LineClassifier.State state = new LineClassifier.State();
+        int loc = 0;
+        int rloc = 0;
+        // Split only at LF, matching git grep's physical-line counting.
+        int start = 0;
+        while (start < text.length()) {
+            int end = text.indexOf('\n', start);
+            if (end < 0) end = text.length();
+            loc++;
+            if (LineClassifier.hasCode(path, text.substring(start, end), state)) rloc++;
+            start = end + 1;
+        }
+        Map<CountingMetric, Integer> counts = new EnumMap<>(CountingMetric.class);
+        counts.put(CountingMetric.LOC, loc);
+        counts.put(CountingMetric.RLOC, rloc);
+        for (TokenCounter counter : tokenCounters) counts.put(counter.metric(), counter.count(text));
+        return new FileMetrics(counts);
+    }
+
+    /** Binary content by Git's NUL-byte heuristic, or a Git LFS pointer standing in for a stored file. */
+    private static boolean isNotSource(byte[] bytes) {
+        int limit = Math.min(bytes.length, BINARY_PROBE_BYTES);
+        for (int i = 0; i < limit; i++) if (bytes[i] == 0) return true;
+        return bytes.length >= LFS_POINTER.length
+                && Arrays.equals(bytes, 0, LFS_POINTER.length, LFS_POINTER, 0, LFS_POINTER.length);
+    }
+
+    private static byte[] concat(byte[] first, byte[] second) {
+        if (second.length == 0) return first;
+        byte[] joined = Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, joined, first.length, second.length);
+        return joined;
+    }
+
+    private static String extension(String path) {
+        int slash = path.lastIndexOf('/');
+        int dot = path.lastIndexOf('.');
+        return dot <= slash ? "" : path.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    @FunctionalInterface
+    private interface RecordConsumer {
+        void accept(String record) throws GitCommandException;
+    }
+
+    /** Splits NUL-terminated UTF-8 records as they arrive. */
+    private static void forEachRecord(InputStream input, RecordConsumer consumer)
+            throws IOException, GitCommandException {
+        byte[] buffer = new byte[1 << 16];
+        ByteArrayOutputStream record = new ByteArrayOutputStream(256);
+        int read;
+        while ((read = input.read(buffer)) >= 0) {
+            int start = 0;
+            for (int i = 0; i < read; i++) {
+                if (buffer[i] != 0) continue;
+                record.write(buffer, start, i - start);
+                consumer.accept(record.toString(StandardCharsets.UTF_8));
+                record.reset();
+                start = i + 1;
+            }
+            record.write(buffer, start, read - start);
+        }
+        if (record.size() > 0) consumer.accept(record.toString(StandardCharsets.UTF_8));
+    }
+
+    private static AnalysisProgress scaled(AnalysisProgress progress, double offset, double span, String label) {
+        return new AnalysisProgress() {
+            @Override public void update(double fraction, String message) {
+                progress.update(offset + span * Math.max(0, Math.min(1, fraction)),
+                        message.isEmpty() ? label : label + ": " + message);
+            }
+            @Override public boolean isCancelled() { return progress.isCancelled(); }
+        };
+    }
+
+    /** Parses {@code git cat-file --batch} responses. */
+    private static final class BlobReader {
+        private final InputStream input;
+
+        BlobReader(InputStream input) {
+            this.input = new java.io.BufferedInputStream(input, 1 << 16);
+        }
+
+        long header(String blob) throws IOException, GitCommandException {
+            ByteArrayOutputStream line = new ByteArrayOutputStream(64);
+            int value;
+            while ((value = input.read()) >= 0 && value != '\n') line.write(value);
+            if (value < 0) throw new GitCommandException("Git stopped before sending " + blob);
+            String[] fields = line.toString(StandardCharsets.US_ASCII).split(" ");
+            if (fields.length != 3 || !fields[1].equals("blob")) {
+                throw new GitCommandException("Could not read Git object " + blob + ": " + line);
+            }
+            return Long.parseLong(fields[2]);
+        }
+
+        byte[] read(int length) throws IOException, GitCommandException {
+            byte[] bytes = input.readNBytes(length);
+            if (bytes.length != length) throw new GitCommandException("Git output ended unexpectedly");
+            return bytes;
+        }
+
+        void skip(long length) throws IOException {
+            input.skipNBytes(length);
+            finish();
+        }
+
+        void finish() throws IOException {
+            input.read(); // Each object is followed by a line feed.
+        }
+    }
+
+    /** Ignore rules and binary attributes for paths, evaluated once per analysis in batches. */
+    private final class Filters {
+        private final boolean respectGitIgnore;
+        private final Set<String> known = new HashSet<>();
+        private final Set<String> ignored = new HashSet<>();
+        /** TRUE forces text and FALSE forces binary, as Git's {@code diff} attribute does for grep. */
+        private final Map<String, Boolean> overrides = new HashMap<>();
+
+        Filters(boolean respectGitIgnore) {
+            this.respectGitIgnore = respectGitIgnore;
+        }
+
+        Boolean textOverride(String path) {
+            return overrides.get(path);
+        }
+
+        void prepare(Set<String> paths, AnalysisProgress progress) throws GitCommandException {
+            List<String> unknown = paths.stream().filter(path -> !known.contains(path)).toList();
+            if (unknown.isEmpty()) return;
+            String input = String.join("\0", unknown) + "\0";
+            if (respectGitIgnore) {
+                for (String path : git.runWithInput(progress, input, "check-ignore", "--no-index", "-z", "--stdin")
+                        .split("\0")) {
+                    if (!path.isEmpty()) ignored.add(path);
+                }
+            }
+            String[] attributes = git.runWithInput(progress, input, "check-attr", "-z", "--stdin", "diff").split("\0");
+            for (int i = 0; i + 2 < attributes.length; i += 3) {
+                if (attributes[i + 2].equals("unset")) overrides.put(attributes[i], Boolean.FALSE);
+                else if (attributes[i + 2].equals("set")) overrides.put(attributes[i], Boolean.TRUE);
+            }
+            known.addAll(unknown);
+        }
+    }
+
+    private record Request(String path, Boolean textOverride) {}
+
+    private record HeadTree(String commit, SortedMap<String, String> files) {}
+
+    private record DiskEntry(long size, long modified, Boolean textOverride, FileMetrics metrics) {}
 }

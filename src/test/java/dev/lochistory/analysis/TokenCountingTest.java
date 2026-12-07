@@ -28,16 +28,16 @@ class TokenCountingTest {
         Files.writeString(repository.resolve("src/b.txt"), "hello world\n");
         git("add", "."); git("commit", "-m", "second");
         var encoding = Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.O200K_BASE);
-        int[] calls = {0};
-        int[] claudeCalls = {0};
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var claudeCalls = new java.util.concurrent.atomic.AtomicInteger();
         var claude = Ctok.forVersion("4.8");
         TokenCounter counter = new TokenCounter() {
             public CountingMetric metric() { return CountingMetric.OPENAI_TOKENS; }
-            public int count(String text) { calls[0]++; return encoding.countTokensOrdinary(text); }
+            public int count(String text) { calls.incrementAndGet(); return encoding.countTokensOrdinary(text); }
         };
         TokenCounter claudeCounter = new TokenCounter() {
             public CountingMetric metric() { return CountingMetric.CLAUDE_TOKENS; }
-            public int count(String text) { claudeCalls[0]++; return new ClaudeTokenCounter().count(text); }
+            public int count(String text) { claudeCalls.incrementAndGet(); return new ClaudeTokenCounter().count(text); }
         };
         var result = new LocHistoryAnalyzer(repository, List.of(counter, claudeCounter))
                 .analyzeAll("HEAD", false, AnalysisProgress.NONE);
@@ -54,8 +54,8 @@ class TokenCountingTest {
                 latest.linesFor("src/a.cpp", true, CountingMetric.CLAUDE_TOKENS));
         assertEquals(latest.linesFor("", false, CountingMetric.OPENAI_TOKENS) * 100.0 / expectedClaude,
                 latest.percentage(CountingMetric.OPENAI_TOKENS, CountingMetric.CLAUDE_TOKENS));
-        assertEquals(2, calls[0]);
-        assertEquals(2, claudeCalls[0]);
+        assertEquals(2, calls.get());
+        assertEquals(2, claudeCalls.get());
         var defaultSnapshot = new LocHistoryAnalyzer(repository).snapshot("HEAD", false, AnalysisProgress.NONE);
         assertEquals(latest.metricsByFile(), defaultSnapshot.metricsByFile());
         assertTrue(new OpenAiTokenCounter().count(first) > 0);

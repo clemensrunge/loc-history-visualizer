@@ -84,15 +84,18 @@ public final class LocHistoryCli {
         PrintStream out = new PrintStream(bytes, true, StandardCharsets.UTF_8);
         out.println("branch\tcommit\ttimestamp\tpath\tkind\trloc\tloc\trloc_percent\topenai_tokens\tclaude_tokens");
         for (LocSnapshot snapshot : result.snapshots()) {
-            List<String> folders = collectFolders(snapshot);
-            emit(out, result.branch(), snapshot, ".", "folder",
-                    snapshot.linesFor("", false, true), snapshot.linesFor("", false, false),
-                    snapshot.linesFor("", false, CountingMetric.OPENAI_TOKENS),
-                    snapshot.linesFor("", false, CountingMetric.CLAUDE_TOKENS));
-            folders.forEach(path -> emit(out, result.branch(), snapshot, path, "folder",
-                    snapshot.linesFor(path, false, true), snapshot.linesFor(path, false, false),
-                    snapshot.linesFor(path, false, CountingMetric.OPENAI_TOKENS),
-                    snapshot.linesFor(path, false, CountingMetric.CLAUDE_TOKENS)));
+            // One pass over the files: large projects have thousands of folders and tens of thousands of files.
+            java.util.Map<String, int[]> folders = new java.util.TreeMap<>();
+            int[] project = new int[4];
+            snapshot.metricsByFile().forEach((file, metrics) -> {
+                add(project, metrics);
+                for (int slash = file.lastIndexOf('/'); slash >= 0; slash = file.lastIndexOf('/', slash - 1)) {
+                    add(folders.computeIfAbsent(file.substring(0, slash), ignored -> new int[4]), metrics);
+                }
+            });
+            emit(out, result.branch(), snapshot, ".", "folder", project[0], project[1], project[2], project[3]);
+            folders.forEach((path, totals) -> emit(out, result.branch(), snapshot, path, "folder",
+                    totals[0], totals[1], totals[2], totals[3]));
             snapshot.metricsByFile().entrySet().stream().sorted(MapEntryComparator.INSTANCE)
                     .forEach(entry -> emit(out, result.branch(), snapshot, entry.getKey(), "file",
                             entry.getValue().rloc(), entry.getValue().loc(),
@@ -252,6 +255,14 @@ public final class LocHistoryCli {
 
     private static String md(String value) {
         return value.replace("|", "\\|").replace("`", "\\`");
+    }
+
+    /** Adds RLOC, LOC, OpenAI tokens, and Claude tokens in TSV column order. */
+    private static void add(int[] totals, FileMetrics metrics) {
+        totals[0] += metrics.rloc();
+        totals[1] += metrics.loc();
+        totals[2] += metrics.value(CountingMetric.OPENAI_TOKENS);
+        totals[3] += metrics.value(CountingMetric.CLAUDE_TOKENS);
     }
 
     private static List<String> collectFolders(LocSnapshot snapshot) {

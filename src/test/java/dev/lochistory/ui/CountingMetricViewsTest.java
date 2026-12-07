@@ -32,7 +32,7 @@ class CountingMetricViewsTest {
     void treemapShowsTokenChangesEvenWhenLineCountsStayTheSame(CountingMetric metric) {
         var panel = new LocTreemapPanel();
         panel.setSize(620, 330);
-        panel.showDiff(snapshot(20), snapshot(10), metric, Set.of());
+        panel.showDiff(snapshot(20), snapshot(10), metric);
         var image = new BufferedImage(620, 330, BufferedImage.TYPE_INT_RGB);
         var graphics = image.createGraphics();
         try { panel.paint(graphics); } finally { graphics.dispose(); }

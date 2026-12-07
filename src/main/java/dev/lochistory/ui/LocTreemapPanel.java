@@ -28,7 +28,6 @@ final class LocTreemapPanel extends JPanel {
     private CountingMetric metric = CountingMetric.RLOC;
     private LocSnapshot diffFrom;
     private LocSnapshot diffTo;
-    private Set<String> collapsedDirectories = Set.of();
 
     LocTreemapPanel() {
         setPreferredSize(new Dimension(620, 330));
@@ -55,28 +54,27 @@ final class LocTreemapPanel extends JPanel {
 
     private void showExcludeMenu(MouseEvent event, PathNode node) {
         JPopupMenu menu = new JPopupMenu();
-        JMenuItem exclude = new JMenuItem(LocHistoryPanel.exclusionActionLabel(
-                node, !node.file() && collapsedDirectories.contains(node.path())));
+        // Excluded folders are not drawn, so every folder shown here can only be excluded.
+        JMenuItem exclude = new JMenuItem(LocHistoryPanel.exclusionActionLabel(node, false));
         exclude.addActionListener(ignored -> excludeListener.accept(node));
         menu.add(exclude);
         menu.show(this, event.getX(), event.getY());
     }
 
-    void showSnapshot(LocSnapshot value, CountingMetric displayMetric, Set<String> collapsed) {
+    /** Lays out exactly the given files: callers pass snapshots with every exclusion already applied. */
+    void showSnapshot(LocSnapshot value, CountingMetric displayMetric) {
         snapshot = value;
         metric = displayMetric;
-        collapsedDirectories = Set.copyOf(collapsed);
         diffFrom = null;
         diffTo = null;
         repaint();
     }
 
-    void showDiff(LocSnapshot from, LocSnapshot to, CountingMetric displayMetric, Set<String> collapsed) {
+    void showDiff(LocSnapshot from, LocSnapshot to, CountingMetric displayMetric) {
         snapshot = to;
         diffFrom = from;
         diffTo = to;
         metric = displayMetric;
-        collapsedDirectories = Set.copyOf(collapsed);
         repaint();
     }
 
@@ -137,10 +135,9 @@ final class LocTreemapPanel extends JPanel {
 
     private void layout(Item item, Rectangle2D.Double bounds, boolean diff) {
         Rectangle pixelBounds = bounds.getBounds();
-        boolean collapsed = collapsedDirectories.contains(item.path);
-        cells.add(new Cell(new PathNode(item.name + (collapsed ? " [excluded]" : ""), item.path,
-                item.file, item.loc, item.rloc, item.count, metric), pixelBounds, diff));
-        if (collapsed || item.children.isEmpty() || bounds.width < 5 || bounds.height < 5) return;
+        cells.add(new Cell(new PathNode(item.name, item.path, item.file, item.loc, item.rloc, item.count, metric),
+                pixelBounds, diff));
+        if (item.children.isEmpty() || bounds.width < 5 || bounds.height < 5) return;
         double header = item.path.isEmpty() ? 0 : Math.min(19, bounds.height / 4);
         Rectangle2D.Double inside = new Rectangle2D.Double(bounds.x + 2, bounds.y + header + 2,
                 Math.max(1, bounds.width - 4), Math.max(1, bounds.height - header - 4));
