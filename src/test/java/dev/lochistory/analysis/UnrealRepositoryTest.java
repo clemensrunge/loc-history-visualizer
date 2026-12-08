@@ -101,7 +101,7 @@ class UnrealRepositoryTest {
             commit("c" + i);
         }
         var analyzer = new LocHistoryAnalyzer(repository, List.of());
-        var history = analyzer.analyzeAll("HEAD", 3, false, AnalysisProgress.NONE);
+        var history = analyzer.analyzeAll("HEAD", 3, false, PathExclusions.NONE, AnalysisProgress.NONE);
         // Newest first, every third commit: c7, c4 and c1; snapshots are returned oldest first.
         assertEquals(List.of("c1", "c4", "c7"), history.snapshots().stream().map(s -> s.commit().subject()).toList());
         assertEquals(List.of(1, 5, 7), history.snapshots().stream().map(s -> s.linesFor("", false)).toList());
@@ -110,7 +110,66 @@ class UnrealRepositoryTest {
                     .snapshot(sampled.commit().hash(), false, AnalysisProgress.NONE);
             assertEquals(fresh.metricsByFile(), sampled.metricsByFile(), sampled.commit().subject());
         }
-        assertThrows(IllegalArgumentException.class, () -> analyzer.analyzeAll("HEAD", 0, false, AnalysisProgress.NONE));
+        assertThrows(IllegalArgumentException.class, () -> analyzer.analyzeAll("HEAD", 0, false, PathExclusions.NONE, AnalysisProgress.NONE));
+    }
+
+    @Test void excludedFoldersAndTypesAreNeverRead() throws Exception {
+        init();
+        write("Game/Source/Player.cpp", "int player;\n");
+        write("Game/Source/Notes.md", "# notes\n");
+        write("Game/Content/Blueprint.txt", "exported blueprint\n");
+        write("Game/Content/Deep/More.txt", "more\n");
+        write("Game/ContentTools/Tool.cpp", "int tool;\n"); // Shares a prefix with Content but is not inside it.
+        commit("one");
+        write("Game/Content/Blueprint.txt", "changed\n");
+        write("Game/Source/Player.cpp", "int player;\nint more;\n");
+        commit("two");
+        write("Game/Content/Local.txt", "local\n");
+        write("Game/Source/Local.md", "local\n");
+
+        var counted = java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        TokenCounter recording = new TokenCounter() {
+            public CountingMetric metric() { return CountingMetric.OPENAI_TOKENS; }
+            public int count(String text) { counted.add(text); return 1; }
+        };
+        var exclusions = new PathExclusions(Set.of("Game/Content"), Set.of("md"));
+        var analyzer = new LocHistoryAnalyzer(repository, List.of(recording));
+        var history = analyzer.appendWorkingTree(
+                analyzer.analyzeAll("HEAD", 1, false, exclusions, AnalysisProgress.NONE), exclusions, AnalysisProgress.NONE);
+        assertEquals(3, history.snapshots().size());
+        for (LocSnapshot snapshot : history.snapshots()) {
+            assertEquals(Set.of("Game/Source/Player.cpp", "Game/ContentTools/Tool.cpp"), snapshot.metricsByFile().keySet(),
+                    snapshot.commit().subject());
+        }
+        assertTrue(counted.stream().noneMatch(text -> text.contains("blueprint") || text.contains("notes")
+                || text.contains("local") || text.equals("more\n") || text.equals("changed\n")), counted.toString());
+        assertTrue(new PathExclusions(Set.of("Game"), Set.of("md", "txt")).excludesAllOf(exclusions));
+        assertFalse(new PathExclusions(Set.of("Game/Content"), Set.of()).excludesAllOf(exclusions));
+        assertFalse(new PathExclusions(Set.of("Game/Content/Deep"), Set.of("md")).excludesAllOf(exclusions));
+    }
+
+    @Test void followsFileNamesAcrossRenamesInBothDirections() throws Exception {
+        init();
+        write("Source/Legacy/Player.cpp", "int player;\nint speed;\nint turn;\n");
+        write("Source/Legacy/Gone.cpp", "int gone;\n");
+        commit("one");
+        git("mv", "Source/Legacy", "Source/Game"); // A module rename moves the whole folder.
+        commit("rename module");
+        write("Source/Game/Player.cpp", "int player;\nint speed;\nint turn;\nint boost;\n");
+        commit("edit");
+        git("mv", "Source/Game/Player.cpp", "Source/Game/Hero.cpp");
+        git("rm", "-q", "Source/Game/Gone.cpp");
+        commit("rename file, delete other");
+        String tip = new LocHistoryAnalyzer(repository).snapshot("HEAD", false, AnalysisProgress.NONE).commit().hash();
+
+        var analyzer = new LocHistoryAnalyzer(repository, List.of());
+        var expected = List.of("Source/Game/Hero.cpp", "Source/Game/Player.cpp", "Source/Legacy/Player.cpp");
+        assertEquals(expected, analyzer.fileNames("Source/Game/Hero.cpp", tip, AnalysisProgress.NONE));
+        // An old name, such as one picked in a diff treemap, resolves forward to the file's current name.
+        assertEquals(expected, analyzer.fileNames("Source/Legacy/Player.cpp", tip, AnalysisProgress.NONE));
+        assertEquals(List.of("Source/Game/Gone.cpp", "Source/Legacy/Gone.cpp"),
+                analyzer.fileNames("Source/Legacy/Gone.cpp", tip, AnalysisProgress.NONE));
+        assertEquals(List.of("Never/Existed.cpp"), analyzer.fileNames("Never/Existed.cpp", tip, AnalysisProgress.NONE));
     }
 
     @Test void analyzesDetachedHead() throws Exception {

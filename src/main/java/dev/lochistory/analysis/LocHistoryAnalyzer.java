@@ -21,6 +21,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +29,8 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -84,11 +87,22 @@ public final class LocHistoryAnalyzer {
 
     public boolean hasGitIgnore() {
         try {
-            return !git.run(AnalysisProgress.NONE, "ls-files", "--cached", "--others", "--exclude-standard",
-                    "--", ".gitignore", "**/.gitignore").isBlank();
+            // Tracked ignore files are found in the index at once; looking for untracked ones walks the whole
+            // working tree, which takes seconds in Unreal projects, so that is the last resort.
+            return !gitIgnoreFiles(false).isEmpty()
+                    || Files.isRegularFile(Path.of(git.run(AnalysisProgress.NONE, "rev-parse", "--show-toplevel").trim(), ".gitignore"))
+                    || !gitIgnoreFiles(true).isEmpty();
         } catch (GitCommandException ignored) {
             return Files.isRegularFile(repository.resolve(".gitignore"));
         }
+    }
+
+    private List<String> gitIgnoreFiles(boolean untracked) throws GitCommandException {
+        List<String> arguments = new ArrayList<>(List.of("ls-files", "--full-name"));
+        arguments.addAll(untracked ? List.of("--others", "--exclude-standard") : List.of("--cached"));
+        arguments.addAll(List.of("--", ".gitignore", "**/.gitignore"));
+        return git.run(AnalysisProgress.NONE, arguments.toArray(String[]::new)).lines()
+                .map(String::trim).filter(value -> !value.isEmpty()).toList();
     }
 
     public List<GitIgnoreRule> gitIgnoreRules() {
@@ -96,10 +110,12 @@ public final class LocHistoryAnalyzer {
             String rootText = git.run(AnalysisProgress.NONE, "rev-parse", "--show-toplevel").trim();
             if (rootText.isEmpty()) return List.of();
             Path root = Path.of(rootText).toAbsolutePath().normalize();
-            String listed = git.run(AnalysisProgress.NONE, "ls-files", "--full-name", "--cached", "--others",
-                    "--exclude-standard", "--", ".gitignore", "**/.gitignore");
+            // Tracked ignore files plus an untracked root one; searching for other untracked ones walks the
+            // whole working tree. Check-ignore still applies every ignore file when counting.
+            Set<String> listed = new LinkedHashSet<>(gitIgnoreFiles(false));
+            if (Files.isRegularFile(root.resolve(".gitignore"))) listed.add(".gitignore");
             List<GitIgnoreRule> rules = new ArrayList<>();
-            for (String relative : listed.lines().map(String::trim).filter(value -> !value.isEmpty()).distinct().toList()) {
+            for (String relative : listed) {
                 Path file = root.resolve(relative).normalize();
                 if (!file.startsWith(root) || !Files.isRegularFile(file)) continue;
                 for (String line : Files.readAllLines(file)) {
@@ -138,22 +154,27 @@ public final class LocHistoryAnalyzer {
 
     public HistoryResult analyze(String branch, int maximumCommits, int sampleEvery,
                                  boolean respectGitIgnore, AnalysisProgress progress) throws GitCommandException {
+        return analyze(branch, maximumCommits, sampleEvery, respectGitIgnore, PathExclusions.NONE, progress);
+    }
+
+    public HistoryResult analyze(String branch, int maximumCommits, int sampleEvery, boolean respectGitIgnore,
+                                 PathExclusions exclusions, AnalysisProgress progress) throws GitCommandException {
         requirePositive(sampleEvery);
         List<CommitInfo> all = readCommits(branch, maximumCommits * sampleEvery, progress);
-        return analyzeCommits(branch, sample(all, sampleEvery, maximumCommits), respectGitIgnore, progress);
+        return analyzeCommits(branch, sample(all, sampleEvery, maximumCommits), respectGitIgnore, exclusions, progress);
     }
 
     public HistoryResult analyzeAll(String branch, boolean respectGitIgnore,
                                     AnalysisProgress progress) throws GitCommandException {
-        return analyzeAll(branch, 1, respectGitIgnore, progress);
+        return analyzeAll(branch, 1, respectGitIgnore, PathExclusions.NONE, progress);
     }
 
     /** Every {@code sampleEvery}th first-parent commit, from the newest back to the initial commit. */
     public HistoryResult analyzeAll(String branch, int sampleEvery, boolean respectGitIgnore,
-                                    AnalysisProgress progress) throws GitCommandException {
+                                    PathExclusions exclusions, AnalysisProgress progress) throws GitCommandException {
         requirePositive(sampleEvery);
         List<CommitInfo> all = readCommits(branch, 0, progress);
-        return analyzeCommits(branch, sample(all, sampleEvery, Integer.MAX_VALUE), respectGitIgnore, progress);
+        return analyzeCommits(branch, sample(all, sampleEvery, Integer.MAX_VALUE), respectGitIgnore, exclusions, progress);
     }
 
     private static void requirePositive(int sampleEvery) {
@@ -169,9 +190,9 @@ public final class LocHistoryAnalyzer {
     }
 
     private HistoryResult analyzeCommits(String branch, List<CommitInfo> sampledNewestFirst,
-                                         boolean respectGitIgnore, AnalysisProgress progress)
-            throws GitCommandException {
-        Filters filters = new Filters(respectGitIgnore && hasGitIgnore());
+                                         boolean respectGitIgnore, PathExclusions exclusions,
+                                         AnalysisProgress progress) throws GitCommandException {
+        Filters filters = new Filters(respectGitIgnore && hasGitIgnore(), exclusions);
         List<LocSnapshot> snapshots = new ArrayList<>();
         int total = sampledNewestFirst.size();
         long entryBudget = Runtime.getRuntime().maxMemory() / 2 / BYTES_PER_SNAPSHOT_ENTRY;
@@ -211,8 +232,56 @@ public final class LocHistoryAnalyzer {
         List<CommitInfo> commits = readCommits(ref, 1, progress);
         if (commits.isEmpty()) throw new GitCommandException("No commit found for " + ref);
         CommitInfo commit = commits.get(0);
-        Filters filters = new Filters(respectGitIgnore && hasGitIgnore());
+        Filters filters = new Filters(respectGitIgnore && hasGitIgnore(), PathExclusions.NONE);
         return new LocSnapshot(commit, measure(readTree(commit.hash(), progress), filters, progress));
+    }
+
+    /**
+     * The names a file had on the first-parent history of {@code tip}, newest first, so a graph can follow it
+     * across renames such as an Unreal module rename. A path that was renamed away is first followed forward
+     * to its latest name. A path Git never knew is returned alone.
+     */
+    public List<String> fileNames(String path, String tip, AnalysisProgress progress) throws GitCommandException {
+        String name = path;
+        String revision = tip;
+        for (int step = 0; !exists(revision, name, progress); step++) {
+            String removal = git.run(progress, "log", "--first-parent", "-1", "--format=%H",
+                    "--end-of-options", revision, "--", name).trim();
+            if (removal.isEmpty() || step == 32) return List.of(path);
+            String renamed = renamedTo(removal, name, progress);
+            if (renamed == null) {
+                revision = removal + "^"; // Deleted: its history ends in the commit before.
+                break;
+            }
+            name = renamed;
+        }
+        List<String> names = new ArrayList<>(List.of(name));
+        String log = git.run(progress, "log", "--first-parent", "--follow", "--name-status", "--format=",
+                "--end-of-options", revision, "--", name);
+        for (String line : log.lines().toList()) {
+            String[] fields = line.split("\t");
+            if (fields.length == 3 && fields[0].startsWith("R") && !names.contains(fields[1])) names.add(fields[1]);
+        }
+        return List.copyOf(names);
+    }
+
+    private boolean exists(String revision, String path, AnalysisProgress progress) throws GitCommandException {
+        return !git.run(progress, "rev-parse", "--verify", "-q", revision + ":" + path).isBlank();
+    }
+
+    /** The new name of {@code path} if the first-parent commit renamed it. */
+    private String renamedTo(String commit, String path, AnalysisProgress progress) throws GitCommandException {
+        String[] fields = git.run(progress, "diff-tree", "-r", "-M", "-z", "--name-status",
+                "--end-of-options", commit + "^", commit).split("\0");
+        for (int i = 0; i < fields.length; i++) {
+            if (fields[i].startsWith("R") || fields[i].startsWith("C")) {
+                if (i + 2 < fields.length && fields[i].startsWith("R") && fields[i + 1].equals(path)) return fields[i + 2];
+                i += 2;
+            } else {
+                i++;
+            }
+        }
+        return null;
     }
 
     /**
@@ -236,19 +305,24 @@ public final class LocHistoryAnalyzer {
 
     public HistoryResult appendWorkingTree(HistoryResult history, AnalysisProgress progress)
             throws GitCommandException, IOException {
+        return appendWorkingTree(history, PathExclusions.NONE, progress);
+    }
+
+    public HistoryResult appendWorkingTree(HistoryResult history, PathExclusions exclusions, AnalysisProgress progress)
+            throws GitCommandException, IOException {
         String status = status(progress);
         if (status.isEmpty()) return history;
         List<LocSnapshot> snapshots = new ArrayList<>(history.snapshots());
-        snapshots.add(workingTreeSnapshot(status, progress));
+        snapshots.add(workingTreeSnapshot(status, exclusions, progress));
         return new HistoryResult(history.branch(), snapshots);
     }
 
     /** Counts current disk contents, including non-ignored untracked files, without changing Git state. */
     public LocSnapshot workingTreeSnapshot(AnalysisProgress progress) throws GitCommandException, IOException {
-        return workingTreeSnapshot(status(progress), progress);
+        return workingTreeSnapshot(status(progress), PathExclusions.NONE, progress);
     }
 
-    private LocSnapshot workingTreeSnapshot(String status, AnalysisProgress progress)
+    private LocSnapshot workingTreeSnapshot(String status, PathExclusions exclusions, AnalysisProgress progress)
             throws GitCommandException, IOException {
         Path root = root(progress);
         String head = git.run(progress, "rev-parse", "HEAD").trim();
@@ -264,10 +338,12 @@ public final class LocHistoryAnalyzer {
         for (String path : changed) {
             committed.remove(path);
             Path file = root.resolve(path);
-            if (isCandidate(path) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) local.put(path, file);
+            if (isCandidate(path) && !exclusions.excludes(path) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                local.put(path, file);
+            }
         }
         // The working-tree point always honors current ignore rules, including for tracked files.
-        Filters filters = new Filters(true);
+        Filters filters = new Filters(true, exclusions);
         Map<String, FileMetrics> metrics = new TreeMap<>(measure(committed, filters,
                 scaled(progress, 0.3, 0.6, "Counting unchanged files")));
         filters.prepare(local.keySet(), progress);
@@ -388,12 +464,15 @@ public final class LocHistoryAnalyzer {
 
     private Map<String, FileMetrics> measure(SortedMap<String, String> files, Filters filters,
                                              AnalysisProgress progress) throws GitCommandException {
-        filters.prepare(files.keySet(), progress);
+        // Excluded folders and file types are dropped first, so Git never checks, reads, or sends them.
+        Set<String> included = new LinkedHashSet<>();
+        for (String path : files.keySet()) if (!filters.exclusions.excludes(path)) included.add(path);
+        filters.prepare(included, progress);
         Map<String, String> keys = new LinkedHashMap<>();
         Map<String, Map<String, Request>> missing = new LinkedHashMap<>();
         for (var entry : files.entrySet()) {
             String path = entry.getKey();
-            if (filters.ignored.contains(path)) continue;
+            if (!included.contains(path) || filters.ignored.contains(path)) continue;
             Boolean textOverride = filters.textOverride(path);
             if (Boolean.FALSE.equals(textOverride)) continue;
             String key = entry.getValue() + ':' + extension(path) + (textOverride == null ? "" : "!");
@@ -603,13 +682,15 @@ public final class LocHistoryAnalyzer {
     /** Ignore rules and binary attributes for paths, evaluated once per analysis in batches. */
     private final class Filters {
         private final boolean respectGitIgnore;
+        private final PathExclusions exclusions;
         private final Set<String> known = new HashSet<>();
         private final Set<String> ignored = new HashSet<>();
         /** TRUE forces text and FALSE forces binary, as Git's {@code diff} attribute does for grep. */
         private final Map<String, Boolean> overrides = new HashMap<>();
 
-        Filters(boolean respectGitIgnore) {
+        Filters(boolean respectGitIgnore, PathExclusions exclusions) {
             this.respectGitIgnore = respectGitIgnore;
+            this.exclusions = exclusions;
         }
 
         Boolean textOverride(String path) {
@@ -620,13 +701,24 @@ public final class LocHistoryAnalyzer {
             List<String> unknown = paths.stream().filter(path -> !known.contains(path)).toList();
             if (unknown.isEmpty()) return;
             String input = String.join("\0", unknown) + "\0";
-            if (respectGitIgnore) {
-                for (String path : git.runWithInput(progress, input, "check-ignore", "--no-index", "-z", "--stdin")
-                        .split("\0")) {
+            // Both checks read every path; running them side by side hides the shorter one.
+            CompletableFuture<String> ignoreCheck = !respectGitIgnore ? CompletableFuture.completedFuture("")
+                    : CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return git.runWithInput(progress, input, "check-ignore", "--no-index", "-z", "--stdin");
+                        } catch (GitCommandException e) {
+                            throw new CompletionException(e);
+                        }
+                    });
+            String[] attributes = git.runWithInput(progress, input, "check-attr", "-z", "--stdin", "diff").split("\0");
+            try {
+                for (String path : ignoreCheck.join().split("\0")) {
                     if (!path.isEmpty()) ignored.add(path);
                 }
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof GitCommandException failure) throw failure;
+                throw e;
             }
-            String[] attributes = git.runWithInput(progress, input, "check-attr", "-z", "--stdin", "diff").split("\0");
             for (int i = 0; i + 2 < attributes.length; i += 3) {
                 if (attributes[i + 2].equals("unset")) overrides.put(attributes[i], Boolean.FALSE);
                 else if (attributes[i + 2].equals("set")) overrides.put(attributes[i], Boolean.TRUE);

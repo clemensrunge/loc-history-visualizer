@@ -3,6 +3,7 @@ package dev.lochistory.ui;
 import dev.lochistory.model.CountingMetric;
 
 import com.intellij.icons.AllIcons;
+import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.util.IconUtil;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
@@ -15,6 +16,7 @@ import dev.lochistory.analysis.GitCommandException;
 import dev.lochistory.analysis.AnalysisProgress;
 import dev.lochistory.analysis.LocHistoryAnalyzer;
 import dev.lochistory.analysis.GitIgnoreRule;
+import dev.lochistory.analysis.PathExclusions;
 import dev.lochistory.model.HistoryResult;
 import dev.lochistory.model.LocSnapshot;
 import org.jetbrains.annotations.NotNull;
@@ -29,7 +31,6 @@ import java.awt.event.MouseEvent;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -46,6 +47,7 @@ final class LocHistoryPanel extends JPanel {
     private final JCheckBox respectGitIgnore = new JCheckBox("Respect .gitignore", true);
     private final JComboBox<String> excludedTypes = new JComboBox<>();
     private final JComboBox<CountingMetric> metric = new JComboBox<>(CountingMetric.values());
+    private final JComboBox<String> xAxis = new JComboBox<>(new String[] {"X axis: per commit", "X axis: by time"});
     private final JBLabel status = new JBLabel("Finding Git branches…");
     private final JTree tree = new JTree(new DefaultMutableTreeNode("No history loaded"));
     private final LocChartPanel chart = new LocChartPanel();
@@ -69,6 +71,11 @@ final class LocHistoryPanel extends JPanel {
     private volatile long nextWorkingTreeCheck;
     private LocHistoryAnalyzer analyzer;
     private Path analyzerDirectory;
+    /** What the current results skipped while counting; including any of it again needs a new analysis. */
+    private PathExclusions analyzedExclusions = PathExclusions.NONE;
+    /** Each file's names across renames, newest first, keyed by path; cleared with every analysis. */
+    private final java.util.Map<String, List<String>> fileNames = new java.util.HashMap<>();
+    private volatile int fileNamesRequest;
 
     LocHistoryPanel(Project project) {
         super(new BorderLayout());
@@ -118,11 +125,14 @@ final class LocHistoryPanel extends JPanel {
             analyzeEntireBranch();
         });
         metric.addActionListener(event -> refreshVisuals());
+        xAxis.addActionListener(event -> chart.setTimeScale(xAxis.getSelectedIndex() == 1));
         respectGitIgnore.addActionListener(event -> {
             refreshExcludedTypesDropdown();
             if (rawResult != null && !busy) startAnalysis(lastAnalysisAll);
         });
         respectGitIgnore.setVisible(false);
+        ExclusionSettings.read(PropertiesComponent.getInstance(project).getValue(ExclusionSettings.KEY),
+                excludedDirectories, excludedExtensions);
         refreshExcludedTypesDropdown();
         excludedTypes.addActionListener(event -> removeSelectedExclusion());
         loadBranches();
@@ -188,6 +198,8 @@ final class LocHistoryPanel extends JPanel {
         controls.add(respectGitIgnore);
         controls.add(excludedTypes);
         controls.add(metric);
+        explain(xAxis, "Space the graph's points evenly, one step per analyzed commit, or place each commit at its commit time so quiet periods and bursts of activity show.");
+        controls.add(xAxis);
 
         JPanel wrapper = new JPanel(new BorderLayout());
         wrapper.add(controls, BorderLayout.NORTH);
@@ -266,7 +278,7 @@ final class LocHistoryPanel extends JPanel {
                 respectGitIgnore.setVisible(gitIgnoreFound);
                 gitIgnoreRules = loadedRules;
                 refreshExcludedTypesDropdown();
-                // A detached HEAD, common in CI and Perforce-mirrored repositories, is analyzed as HEAD.
+                // A detached HEAD, common in CI and mirrored checkouts, is analyzed as HEAD.
                 List<String> choices = current.isEmpty()
                         ? java.util.stream.Stream.concat(java.util.stream.Stream.of("HEAD"), found.stream()).toList()
                         : found;
@@ -299,6 +311,7 @@ final class LocHistoryPanel extends JPanel {
         int limit = (Integer) maximumCommits.getValue();
         int stride = (Integer) sampleEvery.getValue();
         boolean useGitIgnore = respectGitIgnore.isVisible() && respectGitIgnore.isSelected();
+        PathExclusions exclusions = currentExclusions();
         setBusy(true, (allCommits ? "Analyzing complete history of " : "Analyzing ") + branch
                 + (allCommits && stride > 1 ? ", sampling every " + stride + " commits" : "") + "…");
 
@@ -314,10 +327,10 @@ final class LocHistoryPanel extends JPanel {
                 try {
                     LocHistoryAnalyzer analyzer = analyzer();
                     committed = allCommits
-                            ? analyzer.analyzeAll(branch, stride, useGitIgnore, adapt(indicator))
-                            : analyzer.analyze(branch, limit, stride, useGitIgnore, adapt(indicator));
+                            ? analyzer.analyzeAll(branch, stride, useGitIgnore, exclusions, adapt(indicator))
+                            : analyzer.analyze(branch, limit, stride, useGitIgnore, exclusions, adapt(indicator));
                     revision = analyzer.workingTreeRevision(adapt(indicator));
-                    loaded = analyzer.appendWorkingTree(committed, adapt(indicator));
+                    loaded = analyzer.appendWorkingTree(committed, exclusions, adapt(indicator));
                 } catch (Exception e) {
                     failure = e;
                 }
@@ -333,6 +346,8 @@ final class LocHistoryPanel extends JPanel {
                 committedResult = committed;
                 workingTreeRevision = revision;
                 lastAnalysisAll = allCommits;
+                analyzedExclusions = exclusions;
+                fileNames.clear();
                 visualResult = applyTypeExclusions(loaded);
                 result = applyExclusions(loaded);
                 if (allCommits) maximumCommits.setValue(Math.max(1, committed.snapshots().size()));
@@ -345,8 +360,14 @@ final class LocHistoryPanel extends JPanel {
                 }
                 refreshVisuals();
                 setBusy(false, summaryText());
+                // Something skipped by this analysis was included again while it ran.
+                if (!currentExclusions().excludesAllOf(exclusions)) startAnalysis(allCommits);
             }
         });
+    }
+
+    private PathExclusions currentExclusions() {
+        return new PathExclusions(excludedDirectories, excludedExtensions);
     }
 
     private void refreshWorkingTree() {
@@ -355,6 +376,7 @@ final class LocHistoryPanel extends JPanel {
         refreshingWorkingTree = true;
         HistoryResult history = committedResult;
         String previousRevision = workingTreeRevision;
+        PathExclusions exclusions = analyzedExclusions;
         ProgressManager.getInstance().run(new Task.Backgroundable(project, "Refresh Local LOC History", false) {
             private HistoryResult updated;
             private String revision;
@@ -371,7 +393,7 @@ final class LocHistoryPanel extends JPanel {
                     if (revision.equals(previousRevision)) return;
                     headChanged = previousRevision != null &&
                             !revision.lines().findFirst().equals(previousRevision.lines().findFirst());
-                    if (!headChanged) updated = analyzer.appendWorkingTree(history, adapt(indicator));
+                    if (!headChanged) updated = analyzer.appendWorkingTree(history, exclusions, adapt(indicator));
                 } catch (Exception e) { failure = e; }
             }
 
@@ -406,15 +428,51 @@ final class LocHistoryPanel extends JPanel {
 
     /**
      * Counted paths show their history with every exclusion applied. An excluded folder shows its own
-     * history, which no total includes, so the graph matches the footprint the tree lists for it.
+     * history, which no total includes, if it was counted before it was excluded. A file's graph follows
+     * the file across renames once Git has listed its earlier names.
      */
     private void showHistory(PathNode node) {
         if (result == null) return;
+        int request = ++fileNamesRequest; // Stops any rename lookup for the previous selection.
         if (!node.file() && excludedDirectories.contains(node.path())) {
-            chart.showSeries(visualResult.snapshots(), node, " [excluded, not in totals]");
-        } else {
-            chart.showSeries(result.snapshots(), node);
+            if (analyzedExclusions.excludesDirectory(node.path())) {
+                chart.showMessage(node.path() + " [excluded]",
+                        "Excluded folders are not counted. Include it again to analyze its history.");
+            } else {
+                chart.showSeries(visualResult.snapshots(), node, " [excluded, not in totals]");
+            }
+            return;
         }
+        List<String> names = node.file() ? fileNames.get(node.path()) : null;
+        chart.showSeries(result.snapshots(), node, "", names == null ? List.of(node.path()) : names);
+        if (node.file() && names == null) followRenames(node, request);
+    }
+
+    /** Looks up a file's earlier names in the background, then redraws its graph if it is still shown. */
+    private void followRenames(PathNode node, int request) {
+        String tip = latestCommit();
+        if (tip == null) return;
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            List<String> names;
+            try {
+                // A newer selection makes this lookup obsolete and stops its Git commands.
+                names = analyzer().fileNames(node.path(), tip, new AnalysisProgress() {
+                    @Override public boolean isCancelled() { return request != fileNamesRequest; }
+                });
+            } catch (Exception e) {
+                return; // The graph keeps the file's own name.
+            }
+            SwingUtilities.invokeLater(() -> {
+                if (project.isDisposed() || !tip.equals(latestCommit())) return;
+                fileNames.put(node.path(), names);
+                if (request == fileNamesRequest) chart.showSeries(result.snapshots(), node, "", names);
+            });
+        });
+    }
+
+    private String latestCommit() {
+        return committedResult == null || committedResult.snapshots().isEmpty() ? null
+                : committedResult.snapshots().getLast().commit().hash();
     }
 
     private void setBusy(boolean busy, String message) {
@@ -459,7 +517,22 @@ final class LocHistoryPanel extends JPanel {
             // After excluding a folder, select its parent: the graph then shows the total without it.
             String path = node.path();
             String parent = path.lastIndexOf('/') < 0 ? "" : path.substring(0, path.lastIndexOf('/'));
-            applyExclusionsAndRefresh(node.file() ? "" : excludedDirectories.contains(path) ? parent : path);
+            exclusionsChanged(node.file() ? "" : excludedDirectories.contains(path) ? parent : path);
+        }
+    }
+
+    /**
+     * Excluding only filters results that are already counted. Including something the last analysis
+     * skipped reruns it; files counted before come from the analyzer's cache.
+     */
+    private void exclusionsChanged(String preferredPath) {
+        // Saved per project, so the next IDE session skips the same files from its first analysis.
+        PropertiesComponent.getInstance(project).setValue(ExclusionSettings.KEY,
+                ExclusionSettings.write(excludedDirectories, excludedExtensions), "");
+        if (rawResult != null && !busy && !currentExclusions().excludesAllOf(analyzedExclusions)) {
+            startAnalysis(lastAnalysisAll);
+        } else {
+            applyExclusionsAndRefresh(preferredPath);
         }
     }
 
@@ -478,7 +551,7 @@ final class LocHistoryPanel extends JPanel {
             return;
         }
         refreshExcludedTypesDropdown();
-        applyExclusionsAndRefresh("");
+        exclusionsChanged("");
     }
 
     private void refreshExcludedTypesDropdown() {
@@ -563,10 +636,7 @@ final class LocHistoryPanel extends JPanel {
     }
 
     private static String extensionOf(String path) {
-        int slash = path.lastIndexOf('/');
-        int dot = path.lastIndexOf('.');
-        if (dot <= slash + 1 || dot == path.length() - 1) return "";
-        return path.substring(dot + 1).toLowerCase(Locale.ROOT);
+        return PathExclusions.extensionOf(path);
     }
 
     private CountingMetric selectedMetric() { return (CountingMetric) metric.getSelectedItem(); }
@@ -576,7 +646,8 @@ final class LocHistoryPanel extends JPanel {
         CountingMetric selected = selectedMetric();
         LocSnapshot latest = result.snapshots().get(result.snapshots().size() - 1);
         LocSnapshot visualLatest = visualResult.snapshots().get(visualResult.snapshots().size() - 1);
-        DefaultMutableTreeNode root = LocTreeBuilder.build(latest, visualLatest, selected, excludedDirectories);
+        DefaultMutableTreeNode root = LocTreeBuilder.build(latest, visualLatest, selected, excludedDirectories,
+                analyzedExclusions::excludesDirectory);
         tree.setModel(new javax.swing.tree.DefaultTreeModel(root));
         if (diffFrom != null && diffTo != null) treemap.showDiff(diffFrom, diffTo, selected);
         else treemap.showSnapshot(latest, selected);

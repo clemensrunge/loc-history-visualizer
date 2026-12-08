@@ -10,6 +10,7 @@ import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseMotionAdapter;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -27,7 +28,10 @@ final class LocChartPanel extends JPanel {
     private List<LocSnapshot> snapshots = List.of();
     private String path = "";
     private boolean file;
+    /** A file's names, newest first; each snapshot counts the first one it contains. */
+    private List<String> names = List.of("");
     private String title = "Project";
+    private String emptyMessage = "Analyze a branch to see history";
     private CountingMetric metric = CountingMetric.RLOC;
     private int hoverIndex = -1;
     private int rangeStart = -1;
@@ -35,6 +39,8 @@ final class LocChartPanel extends JPanel {
     private BiConsumer<LocSnapshot, LocSnapshot> rangeListener = (from, to) -> {};
     private Runnable rangeClearListener = () -> {};
     private Consumer<PathNode> excludeListener = ignored -> {};
+    private boolean timeScale;
+    private Axis axis;
 
     LocChartPanel() {
         setPreferredSize(new Dimension(520, 270));
@@ -113,13 +119,53 @@ final class LocChartPanel extends JPanel {
         showSeries(values, selected, "");
     }
 
+    /** Places commits by commit time instead of spacing every analyzed commit evenly. */
+    void setTimeScale(boolean value) {
+        if (timeScale == value) return;
+        timeScale = value;
+        axis = null;
+        repaint();
+    }
+
     void showSeries(List<LocSnapshot> values, PathNode selected, String titleSuffix) {
+        showSeries(values, selected, titleSuffix, List.of(selected.path()));
+    }
+
+    /** For a file, {@code fileNames} lists its names across renames, newest first, starting with its own. */
+    void showSeries(List<LocSnapshot> values, PathNode selected, String titleSuffix, List<String> fileNames) {
         snapshots = values;
+        axis = null;
         path = selected.path();
         file = selected.file();
-        title = (selected.path().isEmpty() ? "Project" : selected.path()) + titleSuffix;
+        names = file && !fileNames.isEmpty() ? List.copyOf(fileNames) : List.of(path);
+        title = (selected.path().isEmpty() ? "Project" : selected.path()) + titleSuffix
+                + (names.size() > 1 ? "  (followed across " + (names.size() - 1)
+                        + (names.size() == 2 ? " rename)" : " renames)") : "");
         metric = selected.metric();
+        emptyMessage = "Analyze a branch to see history";
         repaint();
+    }
+
+    /** Shows a title and an explanation instead of a graph. */
+    void showMessage(String heading, String message) {
+        snapshots = List.of();
+        axis = null;
+        hoverIndex = -1;
+        title = heading;
+        emptyMessage = message;
+        repaint();
+    }
+
+    /** The count at a snapshot; a file is counted under the newest of its names that the snapshot contains. */
+    private int valueAt(LocSnapshot snapshot) {
+        String name = nameAt(snapshot);
+        return name == null ? 0 : snapshot.linesFor(name, file, metric);
+    }
+
+    private String nameAt(LocSnapshot snapshot) {
+        if (!file) return path;
+        for (String name : names) if (snapshot.metricsByFile().containsKey(name)) return name;
+        return null;
     }
 
     @Override
@@ -134,11 +180,11 @@ final class LocChartPanel extends JPanel {
             g.drawString(title, LEFT, 17);
             if (snapshots.isEmpty()) {
                 g.setColor(JBColor.GRAY);
-                g.drawString("Analyze a branch to see history", LEFT, TOP + 30);
+                g.drawString(emptyMessage, LEFT, TOP + 30);
                 return;
             }
 
-            int observedMax = snapshots.stream().mapToInt(s -> s.linesFor(path, file, metric)).max().orElse(0);
+            int observedMax = snapshots.stream().mapToInt(this::valueAt).max().orElse(0);
             NiceScale scale = niceScale(observedMax, plotHeight);
             int max = scale.maximum();
             drawSelectedRange(g, plotWidth, plotHeight);
@@ -154,7 +200,7 @@ final class LocChartPanel extends JPanel {
             g.setStroke(new BasicStroke(2.2f));
             for (int i = 0; i < snapshots.size(); i++) {
                 int x = xAt(i, plotWidth);
-                int count = snapshots.get(i).linesFor(path, file, metric);
+                int count = valueAt(snapshots.get(i));
                 int y = TOP + plotHeight - (int) Math.round(count * plotHeight / (double) max);
                 if (previousX >= 0) g.drawLine(previousX, previousY, x, y);
                 g.fillOval(x - 3, y - 3, 7, 7);
@@ -210,22 +256,36 @@ final class LocChartPanel extends JPanel {
     }
 
     private void drawDateTicks(Graphics2D g, int plotWidth, int plotHeight) {
-        int tickCount = Math.min(snapshots.size(), Math.max(2, plotWidth / 120 + 1));
+        Axis layout = axis();
+        int wanted = Math.max(2, plotWidth / 120 + 1);
+        if (layout.timed()) {
+            // Evenly spaced dates, so the distance between labels is the same span of time.
+            for (int tick = 0; tick < wanted; tick++) {
+                double fraction = tick / (wanted - 1.0);
+                Instant time = Instant.ofEpochSecond(layout.start() + Math.round(fraction * layout.span()));
+                drawDateTick(g, LEFT + (int) Math.round(fraction * plotWidth), DATE.format(time), plotWidth, plotHeight);
+            }
+            return;
+        }
+        int tickCount = Math.min(snapshots.size(), wanted);
         int previousIndex = -1;
         for (int tick = 0; tick < tickCount; tick++) {
             int index = tickCount == 1 ? 0 : (int) Math.round(tick * (snapshots.size() - 1.0) / (tickCount - 1));
             if (index == previousIndex) continue;
             previousIndex = index;
-            int x = xAt(index, plotWidth);
-            g.setColor(new JBColor(new Color(225, 225, 225), new Color(50, 52, 55)));
-            g.drawLine(x, TOP, x, TOP + plotHeight);
-            g.setColor(getForeground());
             String date = snapshots.get(index).commit().hash().equals("WORKTREE")
                     ? "Working tree" : DATE.format(snapshots.get(index).commit().time());
-            int labelWidth = g.getFontMetrics().stringWidth(date);
-            int labelX = Math.max(LEFT, Math.min(LEFT + plotWidth - labelWidth, x - labelWidth / 2));
-            g.drawString(date, labelX, getHeight() - 12);
+            drawDateTick(g, xAt(index, plotWidth), date, plotWidth, plotHeight);
         }
+    }
+
+    private void drawDateTick(Graphics2D g, int x, String label, int plotWidth, int plotHeight) {
+        g.setColor(new JBColor(new Color(225, 225, 225), new Color(50, 52, 55)));
+        g.drawLine(x, TOP, x, TOP + plotHeight);
+        g.setColor(getForeground());
+        int labelWidth = g.getFontMetrics().stringWidth(label);
+        int labelX = Math.max(LEFT, Math.min(LEFT + plotWidth - labelWidth, x - labelWidth / 2));
+        g.drawString(label, labelX, getHeight() - 12);
     }
 
     @Override
@@ -248,18 +308,24 @@ final class LocChartPanel extends JPanel {
                             "<br>Total " + metric + ": " + signed(to.linesFor("", false, metric) - from.linesFor("", false, metric)) +
                             " → " + String.format("%,d", to.linesFor("", false, metric)));
         }
-        return "<html><b>" + String.format("%,d", value.linesFor(path, file, metric)) +
+        String name = nameAt(value);
+        String renamed = name != null && !name.equals(path) ? "<br>as " + escape(name) : "";
+        return "<html><b>" + String.format("%,d", valueAt(value)) +
                 (" " + metric) + "</b><br>" +
                 DATE.format(value.commit().time()) + " · " + value.commit().shortHash() + "<br>" +
-                escape(value.commit().subject()) + range + "</html>";
+                escape(value.commit().subject()) + renamed + range + "</html>";
     }
 
     private int nearestIndex(int mouseX) {
         if (snapshots.isEmpty()) return -1;
         int plotWidth = Math.max(1, getWidth() - LEFT - RIGHT);
-        int index = snapshots.size() == 1 ? 0 : (int) Math.round(
-                (mouseX - LEFT) * (snapshots.size() - 1) / (double) plotWidth);
-        return Math.max(0, Math.min(snapshots.size() - 1, index));
+        double target = (mouseX - LEFT) / (double) plotWidth;
+        double[] positions = axis().positions();
+        int nearest = 0;
+        for (int i = 1; i < positions.length; i++) {
+            if (Math.abs(positions[i] - target) < Math.abs(positions[nearest] - target)) nearest = i;
+        }
+        return nearest;
     }
 
     private void fireRange() {
@@ -273,8 +339,30 @@ final class LocChartPanel extends JPanel {
     }
 
     private int xAt(int index, int plotWidth) {
-        if (snapshots.size() == 1) return LEFT + plotWidth / 2;
-        return LEFT + (int) Math.round(index * plotWidth / (double) (snapshots.size() - 1));
+        return LEFT + (int) Math.round(axis().positions()[index] * plotWidth);
+    }
+
+    /** Each snapshot's horizontal position from 0 to 1, evenly spaced or proportional to commit time. */
+    private Axis axis() {
+        if (axis != null) return axis;
+        int count = snapshots.size();
+        double[] positions = new double[count];
+        if (count == 1) positions[0] = 0.5;
+        long[] seconds = new long[count];
+        long latest = Long.MIN_VALUE;
+        for (int i = 0; i < count; i++) {
+            // Commit times can step backwards after rebases or clock skew; the line must still run left to right.
+            latest = Math.max(latest, snapshots.get(i).commit().time().getEpochSecond());
+            seconds[i] = latest;
+        }
+        long start = count == 0 ? 0 : seconds[0];
+        long span = count == 0 ? 0 : seconds[count - 1] - start;
+        boolean timed = timeScale && span > 0;
+        for (int i = 0; count > 1 && i < count; i++) {
+            positions[i] = timed ? (seconds[i] - start) / (double) span : i / (count - 1.0);
+        }
+        axis = new Axis(positions, timed, start, span);
+        return axis;
     }
 
     private static String escape(String text) {
@@ -282,4 +370,5 @@ final class LocChartPanel extends JPanel {
     }
 
     private record NiceScale(int maximum, int step) {}
+    private record Axis(double[] positions, boolean timed, long start, long span) {}
 }

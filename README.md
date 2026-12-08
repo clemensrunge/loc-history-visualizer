@@ -24,9 +24,13 @@ To run a development CLion instance instead (requires JDK 21 and Git):
 - Shows aggregate counts in a folder tree, file-type-colored squarified treemap, and interactive history graph.
 - Displays commit count and selected metric total, followed by the RLOC/LOC percentage, OpenAI and Claude token totals, and OpenAI/Claude percentage on the second header line.
 - Uses rounded Y-axis scales, grid lines, responsive tooltips, date ticks, and a commit-snapping hover guide.
+- The **X axis** dropdown spaces the graph's points evenly per analyzed commit, or places each commit at its commit time so quiet periods and bursts of activity show.
+- A file's graph follows the file across renames and folder moves, such as a renamed module; the tooltip names the file as it was then.
 - Drag between commits in the graph to show an absolute-change treemap. Additions retain their file-type color; removals use its desaturated form. Tooltips show signed changes and resulting totals.
 - Right-click a file to exclude its complete file type from every snapshot and statistic.
 - Right-click a folder to exclude it from counts, graphs, and the treemap, so the remaining code fills the treemap. The tree keeps a collapsed `[excluded]` entry: select it to graph the excluded folder's own history, or right-click it to include the folder again.
+- Excluded folders and file types are skipped from the next analysis on, without being read, which makes excluding a large folder also speed analysis up. Their tree entry then reads *not counted*; including one again reruns the analysis, reusing every count already made.
+- Manual exclusions are saved per project in the IDE's workspace settings (not shared through Git), so they also apply to the first analysis after a restart.
 - Lists manual exclusions and `.gitignore` rules in the toolbar dropdown. Selecting a manual entry removes that exclusion.
 - Respects root and nested `.gitignore` rules by default. Toggling this setting reruns the previous analysis mode so every view stays consistent.
 - Always omits dot-directories such as `.git`, `.github`, `.idea`, and `.cache`.
@@ -39,7 +43,7 @@ To run a development CLion instance instead (requires JDK 21 and Git):
 Open the `.uproject` or `.sln` in Rider as usual. The tool window analyzes the Git repository that contains the project, even when the repository root is above the `.uproject` folder.
 
 - Source, `Build.cs`/`Target.cs`, `.ini` configuration, `.uproject`/`.uplugin`, and shaders (`.usf`, `.ush`, `.hlsl`) are counted. RLOC also recognizes comments in `.inl`, shader, `.ini` (`;`), PowerShell, and batch files.
-- Assets in `Content` are binary and are not counted. Text exports stored beside them, such as `.txt` dumps of Blueprints, are counted; right-click `Content` in the tree to exclude it.
+- Assets in `Content` are binary and are not counted. Text exports stored beside them, such as `.txt` dumps of Blueprints, are counted; right-click `Content` in the tree to exclude it, which also makes analysis much faster.
 - A detached HEAD is offered as **HEAD** in the branch list.
 - Snapshots stay in the IDE's memory. When a long history of a large project would not fit, analysis stops with the number of commits that would, so you can raise **Sample every**.
 - Working-tree checks only examine files that Git reports as changed, and slow repositories are checked less often.

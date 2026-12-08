@@ -8,17 +8,24 @@ import javax.swing.tree.DefaultMutableTreeNode;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Set;
+import java.util.function.Predicate;
 
 final class LocTreeBuilder {
     private LocTreeBuilder() {}
 
     static DefaultMutableTreeNode build(LocSnapshot snapshot, LocSnapshot rollupSource,
                                         CountingMetric metric, Set<String> collapsedDirectories) {
+        return build(snapshot, rollupSource, metric, collapsedDirectories, path -> false);
+    }
+
+    /** {@code notCounted} names excluded folders that analysis skipped, so they have no numbers to show. */
+    static DefaultMutableTreeNode build(LocSnapshot snapshot, LocSnapshot rollupSource, CountingMetric metric,
+                                        Set<String> collapsedDirectories, Predicate<String> notCounted) {
         MutablePath root = new MutablePath("Project", "", false);
         snapshot.metricsByFile().forEach((path, metrics) -> insert(root, path, metrics.loc(), metrics.rloc(), metrics.value(metric)));
         collapsedDirectories.forEach(path -> insertCollapsed(root, path,
                 rollupSource.linesFor(path, false, false), rollupSource.linesFor(path, false, true), rollupSource.linesFor(path, false, metric)));
-        return freeze(root, metric, collapsedDirectories);
+        return freeze(root, metric, collapsedDirectories, notCounted);
     }
 
     private static void insertCollapsed(MutablePath root, String path, int loc, int rloc, int count) {
@@ -60,12 +67,13 @@ final class LocTreeBuilder {
     }
 
     private static DefaultMutableTreeNode freeze(MutablePath value, CountingMetric metric,
-                                                 Set<String> collapsedDirectories) {
+                                                 Set<String> collapsedDirectories, Predicate<String> notCounted) {
         boolean collapsed = collapsedDirectories.contains(value.path);
         DefaultMutableTreeNode node = new DefaultMutableTreeNode(
                 new PathNode(value.name + (collapsed ? " [excluded]" : ""), value.path,
-                        value.file, value.loc, value.rloc, value.count, metric));
-        if (!collapsed) value.children.values().forEach(child -> node.add(freeze(child, metric, collapsedDirectories)));
+                        value.file, value.loc, value.rloc, value.count, metric,
+                        !collapsed || !notCounted.test(value.path)));
+        if (!collapsed) value.children.values().forEach(child -> node.add(freeze(child, metric, collapsedDirectories, notCounted)));
         return node;
     }
 
