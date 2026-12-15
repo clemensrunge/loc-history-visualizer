@@ -4,6 +4,10 @@ import dev.lochistory.model.CountingMetric;
 
 import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.fileEditor.FileEditorManager;
+import com.intellij.openapi.vfs.LocalFileSystem;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.util.IconUtil;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
@@ -91,6 +95,15 @@ final class LocHistoryPanel extends JPanel {
         tree.addMouseListener(new MouseAdapter() {
             @Override public void mousePressed(MouseEvent event) { maybeShowTreeMenu(event); }
             @Override public void mouseReleased(MouseEvent event) { maybeShowTreeMenu(event); }
+            @Override public void mouseClicked(MouseEvent event) {
+                // Selecting does not open files: the panel also selects tree entries itself, for example after an exclusion.
+                if (!SwingUtilities.isLeftMouseButton(event) || event.getClickCount() != 2) return;
+                TreePath clicked = tree.getPathForLocation(event.getX(), event.getY());
+                if (clicked != null && clicked.getLastPathComponent() instanceof DefaultMutableTreeNode node
+                        && node.getUserObject() instanceof PathNode path && path.file()) {
+                    openInEditor(path);
+                }
+            }
         });
         JSplitPane visualSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, treemap, chart);
         visualSplit.setResizeWeight(0.58);
@@ -101,6 +114,7 @@ final class LocHistoryPanel extends JPanel {
         add(mainSplit, BorderLayout.CENTER);
         treemap.setSelectionListener(this::showHistory);
         treemap.setExcludeListener(this::excludeFileType);
+        treemap.setOpenListener(this::openInEditor);
         chart.setExcludeListener(this::excludeFileType);
         // The treemap shows only what is counted, so excluded folders free their area for the remaining code.
         chart.setRangeListener((from, to) -> {
@@ -452,7 +466,7 @@ final class LocHistoryPanel extends JPanel {
     private void followRenames(PathNode node, int request) {
         String tip = latestCommit();
         if (tip == null) return;
-        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread(() -> {
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
             List<String> names;
             try {
                 // A newer selection makes this lookup obsolete and stops its Git commands.
@@ -467,6 +481,30 @@ final class LocHistoryPanel extends JPanel {
                 fileNames.put(node.path(), names);
                 if (request == fileNamesRequest) chart.showSeries(result.snapshots(), node, "", names);
             });
+        });
+    }
+
+    /**
+     * Opens a double-clicked file in the editor and focuses it, as the Project view does. Paths are relative
+     * to the repository's top level; a file that only exists in history cannot be opened.
+     */
+    private void openInEditor(PathNode node) {
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            VirtualFile file;
+            try {
+                Path path = analyzer().topLevel(AnalysisProgress.NONE).resolve(node.path());
+                file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+            } catch (Exception e) {
+                file = null;
+            }
+            VirtualFile found = file;
+            ApplicationManager.getApplication().invokeLater(() -> {
+                if (found != null && found.isValid() && !found.isDirectory()) {
+                    FileEditorManager.getInstance(project).openFile(found, true);
+                } else if (!busy) {
+                    status.setText(node.path() + " is not in the working tree, so it cannot be opened.");
+                }
+            }, project.getDisposed());
         });
     }
 

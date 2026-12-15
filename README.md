@@ -4,7 +4,15 @@ Track LOC, RLOC, OpenAI tokens, and Claude tokens across Git commits and branche
 
 ## Run it
 
-Install the plugin ZIP through **Settings → Plugins → ⚙ → Install Plugin from Disk** in CLion, Rider, or another JetBrains IDE. Open a Git project, choose **View → Tool Windows → LOC History**, then click **Analyze**. In smaller repositories, **Analyze All** covers the complete history.
+To install it with automatic updates, open **Settings → Plugins → ⚙ → Manage Plugin Repositories** in CLion, Rider, or another JetBrains IDE and add:
+
+```text
+https://github.com/clemensrunge/loc-history-visualizer/releases/latest/download/updatePlugins.xml
+```
+
+Then search the **Marketplace** tab for **LOC History Visualizer** and install it. New releases appear under **Updates**. A ZIP installed through **⚙ → Install Plugin from Disk** also works, but the IDE cannot update it and shows a "Cannot update plugin" warning. Adding the repository above and choosing it under **Choose where to get updates from** fixes that.
+
+Open a Git project, choose **View → Tool Windows → LOC History**, then click **Analyze**. In smaller repositories, **Analyze All** covers the complete history.
 
 To run a development CLion instance instead (requires JDK 21 and Git):
 
@@ -22,6 +30,7 @@ To run a development CLion instance instead (requires JDK 21 and Git):
 - **Analyze** samples a configurable number of first-parent commits; **Analyze All** walks back to the initial commit and fills in the discovered commit count. Both take every Nth commit as set in **Sample every**.
 - Offers a counting dropdown for physical **LOC**, **RLOC** (nonblank, non-comment lines), **OpenAI tokens**, and **Claude 4.8+ tokens** (tokenizer details in the tooltip). Switching updates all views and statistics without rerunning analysis.
 - Shows aggregate counts in a folder tree, file-type-colored squarified treemap, and interactive history graph.
+- Click a file or folder in the tree or treemap to graph its history; double-click a file to open it in the editor.
 - Displays commit count and selected metric total, followed by the RLOC/LOC percentage, OpenAI and Claude token totals, and OpenAI/Claude percentage on the second header line.
 - Uses rounded Y-axis scales, grid lines, responsive tooltips, date ticks, and a commit-snapping hover guide.
 - The **X axis** dropdown spaces the graph's points evenly per analyzed commit, or places each commit at its commit time so quiet periods and bursts of activity show.
@@ -65,11 +74,11 @@ To compile against an IDE you already have installed instead of downloading CLio
 ./gradlew buildPlugin -PplatformLocalPath="$LOCALAPPDATA/Programs/Rider"
 ```
 
-Download a permanent, installable plugin ZIP from the repository's **Releases** page. Maintainers publish one by pushing a version tag, for example:
+Download a permanent, installable plugin ZIP from the repository's **Releases** page. Each release also carries the `updatePlugins.xml` plugin repository descriptor that IDEs poll for updates. Maintainers publish a release by pushing a tag that matches `pluginVersion` in `gradle.properties` (the build fails otherwise), for example:
 
 ```bash
-git tag v0.10.0
-git push origin v0.10.0
+git tag v0.10.1
+git push origin v0.10.1
 ```
 
 For development builds, open the repository's **Actions** tab, select a successful **Build plugin** run, and download the `loc-history-visualizer-plugin` artifact. Its archive contains the installable plugin ZIP.
@@ -171,7 +180,7 @@ The included [GitHub Actions workflow](.github/workflows/loc-history.yml):
 
 The workflow checks out full history (`fetch-depth: 0`) so comparisons and complete reports are available.
 
-The separate [plugin build workflow](.github/workflows/build-plugin.yml) runs tests and plugin configuration checks, builds the installable ZIP, and uploads it as a 90-day GitHub Actions artifact on pushes, pull requests, and manual runs. Pushing a `v*` tag additionally creates a GitHub Release with the installable ZIP as a permanent release asset.
+The separate [plugin build workflow](.github/workflows/build-plugin.yml) runs tests and plugin configuration checks, builds the installable ZIP, and uploads it as a 90-day GitHub Actions artifact on pushes, pull requests, and manual runs. Pushing a `v*` tag additionally creates a GitHub Release with the installable ZIP and the `updatePlugins.xml` plugin repository descriptor as permanent release assets.
 
 ## Counting and exclusions
 

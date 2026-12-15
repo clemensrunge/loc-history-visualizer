@@ -74,6 +74,7 @@ public final class LocHistoryAnalyzer {
     private final Map<String, FileMetrics> blobMetrics = new ConcurrentHashMap<>();
     private final Map<String, DiskEntry> diskMetrics = new ConcurrentHashMap<>();
     private volatile HeadTree headTree;
+    private volatile Path topLevel;
 
     public LocHistoryAnalyzer(Path repository) {
         this(repository, List.of(new OpenAiTokenCounter(), new ClaudeTokenCounter()));
@@ -289,7 +290,7 @@ public final class LocHistoryAnalyzer {
      * lists. Files that status does not list match the index, so large repositories need no full scan.
      */
     public String workingTreeRevision(AnalysisProgress progress) throws GitCommandException, IOException {
-        Path root = root(progress);
+        Path root = topLevel(progress);
         StringBuilder revision = new StringBuilder(git.run(progress, "rev-parse", "HEAD"));
         String status = status(progress);
         revision.append(status);
@@ -324,7 +325,7 @@ public final class LocHistoryAnalyzer {
 
     private LocSnapshot workingTreeSnapshot(String status, PathExclusions exclusions, AnalysisProgress progress)
             throws GitCommandException, IOException {
-        Path root = root(progress);
+        Path root = topLevel(progress);
         String head = git.run(progress, "rev-parse", "HEAD").trim();
         HeadTree cached = headTree;
         if (cached == null || !cached.commit().equals(head)) {
@@ -357,8 +358,11 @@ public final class LocHistoryAnalyzer {
         return new LocSnapshot(new CommitInfo("WORKTREE", Instant.now(), "Local working tree"), metrics);
     }
 
-    private Path root(AnalysisProgress progress) throws GitCommandException {
-        return Path.of(git.run(progress, "rev-parse", "--show-toplevel").trim());
+    /** The repository's top-level folder, which every analyzed path is relative to. */
+    public Path topLevel(AnalysisProgress progress) throws GitCommandException {
+        Path known = topLevel;
+        if (known == null) topLevel = known = Path.of(git.run(progress, "rev-parse", "--show-toplevel").trim());
+        return known;
     }
 
     private String status(AnalysisProgress progress) throws GitCommandException {

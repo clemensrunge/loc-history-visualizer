@@ -25,6 +25,7 @@ final class LocTreemapPanel extends JPanel {
     private LocSnapshot snapshot;
     private Consumer<PathNode> selectionListener = ignored -> {};
     private Consumer<PathNode> excludeListener = ignored -> {};
+    private Consumer<PathNode> openListener = ignored -> {};
     private CountingMetric metric = CountingMetric.RLOC;
     private LocSnapshot diffFrom;
     private LocSnapshot diffTo;
@@ -39,7 +40,11 @@ final class LocTreemapPanel extends JPanel {
                 if (SwingUtilities.isRightMouseButton(event) && (hit.node.file() || !hit.node.path().isEmpty())) {
                     showExcludeMenu(event, hit.node);
                 }
-                else if (SwingUtilities.isLeftMouseButton(event)) selectionListener.accept(hit.node);
+                else if (SwingUtilities.isLeftMouseButton(event)) {
+                    // The first click of a double-click has already selected the file.
+                    if (event.getClickCount() == 1) selectionListener.accept(hit.node);
+                    else if (event.getClickCount() == 2 && hit.node.file()) openListener.accept(hit.node);
+                }
             }
         });
     }
@@ -50,6 +55,11 @@ final class LocTreemapPanel extends JPanel {
 
     void setExcludeListener(Consumer<PathNode> listener) {
         excludeListener = listener;
+    }
+
+    /** Called with a file that was double-clicked. */
+    void setOpenListener(Consumer<PathNode> listener) {
+        openListener = listener;
     }
 
     private void showExcludeMenu(MouseEvent event, PathNode node) {
@@ -213,11 +223,16 @@ final class LocTreemapPanel extends JPanel {
                     (metric == CountingMetric.LOC || metric == CountingMetric.RLOC ? "" :
                             metric + ": <b>" + signed(hit.node.lines()) + " → " +
                             String.format("%,d", diffTo.linesFor(hit.node.path(), hit.node.file(), metric)) + "</b><br>") +
-                    diffFrom.commit().shortHash() + " → " + diffTo.commit().shortHash() + "</html>";
+                    diffFrom.commit().shortHash() + " → " + diffTo.commit().shortHash() + openHint(hit.node) + "</html>";
         }
         return "<html><b>" + hit.node.path() + "</b><br>" + String.format("%,d", hit.node.lines()) +
                 (" " + hit.node.metric()) + "<br>RLOC/LOC: " +
-                String.format("%.1f%%", hit.node.loc() == 0 ? 0 : hit.node.rloc() * 100.0 / hit.node.loc()) + "</html>";
+                String.format("%.1f%%", hit.node.loc() == 0 ? 0 : hit.node.rloc() * 100.0 / hit.node.loc()) +
+                openHint(hit.node) + "</html>";
+    }
+
+    private static String openHint(PathNode node) {
+        return node.file() ? "<br><i>Double-click to open in the editor</i>" : "";
     }
 
     private Cell hit(Point point) {

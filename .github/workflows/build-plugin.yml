@@ -37,8 +37,38 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      # A custom plugin repository lets IDEs find updates for ZIP installs. Users add
+      # .../releases/latest/download/updatePlugins.xml under Manage Plugin Repositories.
+      - name: Generate plugin repository descriptor
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          DOWNLOAD_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          zip=$(ls build/distributions/*.zip)
+          python3 - build/tmp/patchPluginXml/plugin.xml "$zip" build/updatePlugins.xml <<'EOF'
+          import os, sys, xml.etree.ElementTree as ET
+          source, zip_path, target = sys.argv[1:]
+          meta = ET.parse(source).getroot()
+          version = meta.findtext("version")
+          if not os.environ["DOWNLOAD_BASE"].endswith("/v" + version):
+              sys.exit(f"Tag does not match plugin version {version}")
+          plugins = ET.Element("plugins")
+          plugin = ET.SubElement(plugins, "plugin", id=meta.findtext("id"),
+                                 url=f"{os.environ['DOWNLOAD_BASE']}/{os.path.basename(zip_path)}",
+                                 version=version)
+          bounds = meta.find("idea-version")
+          ET.SubElement(plugin, "idea-version",
+                        {k: v for k, v in bounds.attrib.items() if k in ("since-build", "until-build")})
+          ET.SubElement(plugin, "name").text = meta.findtext("name")
+          ET.SubElement(plugin, "vendor").text = meta.findtext("vendor")
+          ET.SubElement(plugin, "description").text = meta.findtext("description")
+          ET.indent(plugins)
+          ET.ElementTree(plugins).write(target, encoding="UTF-8", xml_declaration=True)
+          EOF
+          cat build/updatePlugins.xml
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" build/distributions/*.zip --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" build/distributions/*.zip build/updatePlugins.xml --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
