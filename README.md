@@ -10,7 +10,7 @@ To install it with automatic updates, open **Settings → Plugins → ⚙ → Ma
 https://github.com/clemensrunge/loc-history-visualizer/releases/latest/download/updatePlugins.xml
 ```
 
-Then search the **Marketplace** tab for **LOC History Visualizer** and install it. New releases appear under **Updates**. A ZIP installed through **⚙ → Install Plugin from Disk** also works, but the IDE cannot update it and shows a "Cannot update plugin" warning. Adding the repository above and choosing it under **Choose where to get updates from** fixes that.
+Then search the **Marketplace** tab for **LOC History Visualizer** and install it. New releases appear under **Updates**. A ZIP installed through **⚙ → Install Plugin from Disk** also works, but the IDE cannot update it and shows a "Cannot update plugin" warning; see [Fix the "Cannot update plugin" warning](#fix-the-cannot-update-plugin-warning).
 
 Open a Git project, choose **View → Tool Windows → LOC History**, then click **Analyze**. In smaller repositories, **Analyze All** covers the complete history.
 
@@ -23,6 +23,20 @@ To run a development CLion instance instead (requires JDK 21 and Git):
 | Full repository view | Commit-range diff |
 |---|---|
 | ![LOC tree, treemap, and history graph](pictures/loc-vis-full.jpg) | ![LOC changes between selected commits](pictures/loc-vis-diff.jpg) |
+
+### Fix the "Cannot update plugin" warning
+
+JetBrains IDEs record where each plugin was installed from and update it only from there. A plugin installed from a ZIP has no such source, so the IDE shows this warning, typically after an IDE update that carried the plugin over:
+
+> Cannot update plugin. Unable to identify where LOC History Visualizer was installed from. Choose where it came from to receive updates.
+
+To fix it:
+
+1. Open **Settings → Plugins → ⚙ → Manage Plugin Repositories**, click **+**, enter the repository URL from above, and click **OK**. Only configured repositories can be chosen as an update source, so add it first.
+2. Click **Choose where to get updates from**, either in the notification or on the plugin's page under **Settings → Plugins**, and select that repository.
+3. If a newer release exists, **LOC History Visualizer** now shows an **Update** button under **Settings → Plugins → Installed**. Click it, then restart the IDE.
+
+The repository setting belongs to the IDE version's configuration. If the warning comes back after a later IDE update, check that the repository is still listed in step 1.
 
 ## What it does
 
